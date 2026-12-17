@@ -45,7 +45,8 @@ This repository contains the complete device-specific source tree - bare-metal c
 
 - **5-finger exit while USB is plugged in**: Triggering the 5-finger return-to-Android gesture while USB power is connected may occasionally land in offline charging mode. Simply press Power to boot normally into Android.
 - **Volatile `/private/var` (ramfs)**: Booting is completely non-destructive and leaves Android intact in slot A; some runtime userland state resets on reboot.
-- **App Store / DRM video**: Apple App Store and DRM-protected streaming (e.g., licensed YouTube streams) are not supported on HakiOS userland.
+- **YouTube in Safari**: Video playback and audio work smoothly (including ads), currently capped at 360p in Safari.
+- **App Store**: App Store opens to the prompt and crashes on launch (standard HakiOS userland limitation).
 
 ---
 
