@@ -1,0 +1,28 @@
+# Build outputs and images (never commit proprietary Apple or vendor images)
+build/
+logs/
+*.img
+*.bin
+*.apfs
+*.hfs
+*.raw
+*.dmg
+*.ipsw
+*.o
+*.elf
+*.ko
+*.dtb
+*.log
+
+# Vendor firmware / calibration binaries
+l_agdsp*
+wcnmodem*
+frsm*
+novatek*.bin
+*.ini
+
+# OS / editor noise
+.DS_Store
+Thumbs.db
+__pycache__/
+*.pyc

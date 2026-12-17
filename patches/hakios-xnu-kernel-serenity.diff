@@ -1,0 +1,1187 @@
+diff --git a/drivers/audio/conf b/drivers/audio/conf
+index eeb9a3d..d4c238f 100644
+--- a/drivers/audio/conf
++++ b/drivers/audio/conf
+@@ -30,3 +30,7 @@ driver MIC
+ driver VIRTIO_SOUND
+ 	file    bsd/dev/hakios.virtio_sound.c
+ 	help    QEMU's virtio sound device as the player of /dev/hakios-audio (virtio_sound=1). QEMU only
++
++driver SPRD_AUDIO
++	file    bsd/dev/hakios.sprd_audio.c
++	help    Native Unisoc VBC/SC2730/FS1588 audio sink via shared loader ring (sprd_audio=1)
+diff --git a/drivers/audio/hakios.audio.c b/drivers/audio/hakios.audio.c
+index 91f784c..cd9d057 100644
+--- a/drivers/audio/hakios.audio.c
++++ b/drivers/audio/hakios.audio.c
+@@ -355,6 +355,10 @@ hakios_audio_init(void)
+ 	report_call = thread_call_allocate(audio_report, NULL);
+ 	audio_recording_init();
+ 	hakios_virtio_sound_init();
++	{
++		extern void hakios_sprd_audio_init(void) __attribute__((weak));
++		if (hakios_sprd_audio_init) hakios_sprd_audio_init();
++	}
+ 	hakios_speaker_init();
+ 	hakios_haptic_init();
+ 	hakios_torch_init();
+diff --git a/drivers/core/hakios.stubs.c b/drivers/core/hakios.stubs.c
+index ed5ca7f..89d097b 100644
+--- a/drivers/core/hakios.stubs.c
++++ b/drivers/core/hakios.stubs.c
+@@ -71,6 +71,9 @@ void hakios_ddr_quiesce(void) {}
+ 
+ #ifndef HAKIOS_ADRENO
+ void hakios_adreno_init(void) {}
++#ifndef CONFIG_HAKIOS_MALI
++void hakios_mali_init(void) {}
++#endif
+ void hakios_adreno_quiesce(void) {}
+ void hakios_adreno_stop(void) {}
+ void hakios_adreno_minute(void) {}
+diff --git a/drivers/gpu/conf b/drivers/gpu/conf
+index 77267bc..7210d95 100644
+--- a/drivers/gpu/conf
++++ b/drivers/gpu/conf
+@@ -7,3 +7,8 @@ driver ADRENO
+ 	file    iokit/Kernel/hakios.gpu.cpp iokitcpp
+ 	help    the Adreno 642L of the SC7280 woken step by step (adreno=N), and HakiosGPU, the IOKit service Mesa, Metal and
+ 	help    the window server draw through (gpu=1, adreno_keep=1; docs/reference/metal.md). Needs the GPU's firmware from the phone (fw-gpu/)
++
++driver MALI
++	file    bsd/dev/hakios.mali.c
++	file    iokit/Kernel/hakios.mali.cpp iokitcpp
++	help    ARM Mali-G57 MC1 (Valhall v9, Unisoc T7250 0x23100000) and HakiosPanfrostGPU IOKit service (mali=6)
+diff --git a/drivers/haptic/hakios.haptic.c b/drivers/haptic/hakios.haptic.c
+index dea76bd..b7360b7 100644
+--- a/drivers/haptic/hakios.haptic.c
++++ b/drivers/haptic/hakios.haptic.c
+@@ -981,6 +981,102 @@ haptic_thread(__unused void *parameter, __unused wait_result_t result)
+ 	thread_terminate(current_thread());
+ }
+ 
++/* ---- haptic=10: Unisoc SC2730 PMIC vibrator via loader shared mailbox (SPRDHAP!) ---- */
++#define LOADER_HAPTIC_MAGIC     0x2150414844525053ULL /* "SPRDHAP!" */
++#define SPRD_TAP_MIN_US         28000ULL              /* 28 ms crisp minimum tap pulse */
++#define SPRD_VIB_MAX_US         1500000ULL            /* 1.5 s max continuous vibration */
++#define SPRD_VIB_REST_US        500000ULL             /* 0.5 s cooldown if capped */
++
++struct sprd_loader_haptic {
++	uint64_t magic;
++	volatile uint32_t want_on;
++	volatile uint32_t req_seq;
++	volatile uint32_t ack_on;
++	volatile uint32_t pulses;
++	volatile uint32_t reg_idle;
++	volatile uint32_t reg_last;
++};
++
++static volatile struct sprd_loader_haptic *sprd_hap;
++
++static void
++sprd_haptic_set(bool on)
++{
++	if (sprd_hap == NULL) {
++		return;
++	}
++	sprd_hap->want_on = on ? 1u : 0u;
++	sprd_hap->req_seq++;
++	__asm__ volatile("dsb sy" ::: "memory");
++}
++
++static void
++sprd_haptic_thread(__unused void *parameter, __unused wait_result_t result)
++{
++	uint64_t shared_pa = 0;
++	if (!PE_parse_boot_argn("battery_shared_pa", &shared_pa, sizeof(shared_pa)) || shared_pa == 0) {
++		say("haptic: sprd: no battery_shared_pa\n");
++		thread_terminate(current_thread());
++		return;
++	}
++	vm_offset_t page = ml_io_map((vm_offset_t)(shared_pa & ~0x3fffULL), 0x4000);
++	sprd_hap = (volatile struct sprd_loader_haptic *)(page + (shared_pa & 0x3fffULL) + 0x100);
++	if (sprd_hap->magic != LOADER_HAPTIC_MAGIC) {
++		say("haptic: sprd: bad mailbox magic %#llx\n", sprd_hap->magic);
++		sprd_hap = NULL;
++		thread_terminate(current_thread());
++		return;
++	}
++	int major = cdevsw_add(-1, &haptic_cdevsw);
++	if (major < 0 || devfs_make_node(makedev(major, 0), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0666, "hakios-haptic") == NULL) {
++		say("haptic: sprd: /dev/hakios-haptic cannot be made\n");
++		thread_terminate(current_thread());
++		return;
++	}
++	say("haptic: SC2730 PMIC vibrator ready (/dev/hakios-haptic, idle=%#06x)\n", sprd_hap->reg_idle);
++
++	bool on = false;
++	uint64_t on_since = 0, rest_until = 0, last_onset = 0;
++
++	while (!leaving) {
++		uint64_t now = now_us();
++		uint64_t h = heard_us, q = quiet_us, o = onset_us;
++		bool active = h != 0 && now - h < ACTIVE_US && (q < h || now - h < 12000ULL);
++
++		if (now < rest_until) {
++			if (on) {
++				sprd_haptic_set(false);
++				on = false;
++			}
++		} else if (!on) {
++			if (active && o != last_onset) {
++				last_onset = o;
++				sprd_haptic_set(true);
++				on = true;
++				on_since = now;
++				taps++;
++				if (taps <= 16) {
++					say("haptic: SC2730 pulse #%u (peak=%u)\n", taps, heard_peak);
++				}
++			}
++		} else {
++			uint64_t dur = now - on_since;
++			if (dur >= SPRD_VIB_MAX_US) {
++				sprd_haptic_set(false);
++				on = false;
++				capped++;
++				rest_until = now + SPRD_VIB_REST_US;
++			} else if (!active && dur >= SPRD_TAP_MIN_US) {
++				sprd_haptic_set(false);
++				on = false;
++			}
++		}
++		wait_ms(4);
++	}
++	sprd_haptic_set(false);
++	thread_terminate(current_thread());
++}
++
+ void
+ hakios_haptic_init(void)
+ {
+@@ -989,6 +1085,12 @@ hakios_haptic_init(void)
+ 	if (!PE_parse_boot_argn("haptic", &level, sizeof(level)) || level == 0) {
+ 		return;
+ 	}
++	if (level == 10) {
++		if (kernel_thread_start(sprd_haptic_thread, NULL, &thread) == KERN_SUCCESS) {
++			thread_deallocate(thread);
++		}
++		return;
++	}
+ 	if (level > 5) {
+ 		level = 5;
+ 	}
+@@ -1001,6 +1103,12 @@ hakios_haptic_init(void)
+ void
+ hakios_haptic_quiesce(void)
+ {
++	if (level == 10 && sprd_hap != NULL) {
++		leaving = true;
++		sprd_haptic_set(false);
++		say("haptic: SC2730 end: %u pulses (%u capped) from %llu frames\n", taps, capped, written_frames);
++		return;
++	}
+ 	if (released && tlmm != 0) {
+ 		leaving = true;
+ 		reset_pin(false);
+diff --git a/drivers/input/hakios.input.c b/drivers/input/hakios.input.c
+index 8452a55..9fe5474 100644
+--- a/drivers/input/hakios.input.c
++++ b/drivers/input/hakios.input.c
+@@ -289,6 +289,7 @@ hakios_input_init(void)
+ 	hakios_ufs_init();
+ 	hakios_net_init();
+ 	hakios_adreno_init();
++	hakios_mali_init();
+ 	hakios_wifi_init();
+ 	hakios_adsp_init();
+ 	hakios_mpss_init();
+diff --git a/drivers/map b/drivers/map
+index a291d3b..a384ccf 100644
+--- a/drivers/map
++++ b/drivers/map
+@@ -67,3 +67,10 @@ power   bsd/dev/hakios.thermal.c
+ power   bsd/dev/hakios.pmic.c
+ power   bsd/dev/hakios.battguard.c
+ bluetooth bsd/dev/hakios.bt.c
++gpu  bsd/dev/hakios.mali.c
++gpu  bsd/sys/hakios_mali_ums9230.h
++gpu  iokit/Kernel/hakios.mali.cpp
++wifi     bsd/dev/hakios.sc2355.c
++wifi     bsd/dev/hakios.sc2355_wpa.c
++
++audio	bsd/dev/hakios.sprd_audio.c
+diff --git a/drivers/net/conf b/drivers/net/conf
+index 068d8e0..0fa7480 100644
+--- a/drivers/net/conf
++++ b/drivers/net/conf
+@@ -8,3 +8,7 @@ standard bsd/dev/hakios.net.c
+ driver VIRTIO_NET
+ 	file    bsd/dev/hakios.virtio_net.c
+ 	help    QEMU's virtio network device as the link behind en0 (virtio_net=1). QEMU only
++
++driver MUSB_NET
++	file    bsd/dev/hakios.musb_net.c
++	help    Unisoc T7250 MUSB HDRC USB Ethernet (RNDIS) gadget behind en0 (usb_net=1)
+diff --git a/drivers/net/hakios.net.c b/drivers/net/hakios.net.c
+index 5c42b95..b53b478 100644
+--- a/drivers/net/hakios.net.c
++++ b/drivers/net/hakios.net.c
+@@ -425,4 +425,12 @@ hakios_net_init(void)
+ 	PE_parse_boot_argn("net_trace", &net_trace, sizeof(net_trace));
+ 	PE_parse_boot_argn("net_names", &net_names, sizeof(net_names));
+ 	hakios_virtio_net_init();
++	{
++		extern void hakios_musb_net_init(void) __attribute__((weak));
++		if (hakios_musb_net_init) hakios_musb_net_init();
++	}
++	{
++		extern void hakios_sc2355_init(void) __attribute__((weak));
++		if (hakios_sc2355_init) hakios_sc2355_init();
++	}
+ }
+diff --git a/drivers/power/hakios.battery.c b/drivers/power/hakios.battery.c
+index 54acd33..42f56d4 100644
+--- a/drivers/power/hakios.battery.c
++++ b/drivers/power/hakios.battery.c
+@@ -108,6 +108,25 @@ battery_poll(void)
+ 	battery_soc_estimated = (sample.flags & LOADER_BATTERY_SOC_ESTIMATED) != 0;
+ 	battery_charger_action = (int)sample.charger_action;
+ 	battery_updates++;
++	{
++		extern void HakiosBatteryReport(const void *state, unsigned size);
++		struct hakios_battery_state st;
++		bzero(&st, sizeof(st));
++		st.size = sizeof(st);
++		st.percent_hundredths = battery_soc_percent * 100;
++		st.voltage_uv = (battery_voltage_mv > 0 ? battery_voltage_mv : 4000) * 1000;
++		st.current_ua = battery_current_ma * 1000;
++		st.temperature_hundredths = battery_temperature_c * 100;
++		st.present = battery_present;
++		st.external = battery_charger_present;
++		st.status = battery_charging ? 1 : (battery_soc_percent >= 100 && battery_charger_present ? 4 : 2);
++		st.full_uah = 5080000;
++		st.design_uah = 5200000;
++		st.charge_uah = (int32_t)(((int64_t)st.full_uah * battery_soc_percent) / 100);
++		st.usb_type = battery_charger_present ? 2 : 0;
++		st.usb_voltage_uv = battery_charger_present ? 5000000 : 0;
++		HakiosBatteryReport(&st, sizeof(st));
++	}
+ }
+ 
+ /*
+@@ -174,6 +193,8 @@ battery_thread(__unused void *parameter, __unused wait_result_t result)
+ 	}
+ }
+ 
++static void sprd_rtc_init_from_bootarg(void);
++
+ void
+ hakios_battery_init(void)
+ {
+@@ -182,6 +203,7 @@ hakios_battery_init(void)
+ 	vm_offset_t page;
+ 	thread_t thread;
+ 
++	sprd_rtc_init_from_bootarg();
+ 	if (!PE_parse_boot_argn("battery", &enabled, sizeof(enabled)) || !enabled) return;
+ 	if (!PE_parse_boot_argn("battery_shared_pa", &shared_pa, sizeof(shared_pa)) || shared_pa == 0) {
+ 		printf("battery: xnuloader did not provide battery_shared_pa\n");
+@@ -203,3 +225,65 @@ hakios_battery_init(void)
+ 	printf("battery: Qualcomm UEFI cache at pa %#llx; polling every 5 seconds\n", shared_pa);
+ 	if (kernel_thread_start(battery_thread, NULL, &thread) == KERN_SUCCESS) thread_deallocate(thread);
+ }
++
++/* ---- Unisoc T7250 MIPI-DSI (0x31100000) 12-bit DCS 0x51 panel backlight (Panel_C3Z_42_02_0a_vid) ---- */
++static uint64_t sprd_rtc_epoch_boot;
++SYSCTL_QUAD(_kern_hakios, OID_AUTO, rtc_epoch, CTLFLAG_RD | CTLFLAG_LOCKED,
++    &sprd_rtc_epoch_boot, "Unix epoch seconds read from SC2730 PMIC RTC at boot");
++
++static void
++sprd_rtc_init_from_bootarg(void)
++{
++	uint64_t ep = 0;
++	if (PE_parse_boot_argn("rtc_epoch", &ep, sizeof(ep)) &&
++	    ep >= 1700000000ULL && ep <= 2500000000ULL) {
++		sprd_rtc_epoch_boot = ep;
++		clock_set_calendar_microtime((clock_sec_t)ep, 0);
++		printf("rtc: calendar set to epoch %llu (SC2730 PMIC)\n", ep);
++	}
++}
++
++static vm_offset_t sprd_dsi_va;
++static int sprd_brightness_level = 700; /* 0..1000 */
++
++static void
++sprd_dsi_set_brightness(int val)
++{
++	if (val < 0) val = 0;
++	if (val > 1000) val = 1000;
++	sprd_brightness_level = val;
++	if (sprd_dsi_va == 0) {
++		sprd_dsi_va = ml_io_map(0x31100000UL, 0x1000);
++		if (sprd_dsi_va == 0) {
++			return;
++		}
++	}
++	/* Panel_C3Z_42_02_0a_vid (lcd_index=0 -> shift=8): b1 = level>>8, b2 = level&0xff */
++	uint32_t level = (val == 0) ? 0u : (120u + ((uint32_t)val * (4095u - 120u)) / 1000u);
++	uint32_t pld = 0x51u | (((level >> 8) & 0x0fu) << 8) | ((level & 0xffu) << 16);
++	volatile uint32_t *dsi = (volatile uint32_t *)sprd_dsi_va;
++	/* Wait until TX payload FIFO (bit 4) and TX cmd FIFO (bit 6) are not full (offset 0x98) */
++	for (uint32_t t = 0; t < 20000u; t++) {
++		if ((dsi[0x98 / 4] & ((1u << 4) | (1u << 6))) == 0) {
++			break;
++		}
++	}
++	dsi[0x70 / 4] = pld;        /* DSI_GEN_PLD */
++	__asm__ volatile("dsb sy" ::: "memory");
++	dsi[0x6c / 4] = 0x00000339u; /* DSI_GEN_HDR: DCS Long Write (0x39), VC 0, len 3 */
++	__asm__ volatile("dsb sy" ::: "memory");
++}
++
++static int
++sysctl_hakios_brightness(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
++{
++	int val = sprd_brightness_level;
++	int err = sysctl_handle_int(oidp, &val, 0, req);
++	if (err == 0 && req->newptr != USER_ADDR_NULL) {
++		sprd_dsi_set_brightness(val);
++	}
++	return err;
++}
++
++SYSCTL_PROC(_kern_hakios, OID_AUTO, brightness, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
++    NULL, 0, sysctl_hakios_brightness, "I", "Unisoc MIPI-DSI panel brightness (0..1000)");
+diff --git a/drivers/storage/hakios.ufs.c b/drivers/storage/hakios.ufs.c
+index c4b6686..4ed8cc7 100644
+--- a/drivers/storage/hakios.ufs.c
++++ b/drivers/storage/hakios.ufs.c
+@@ -87,8 +87,11 @@ extern void FlushPoC_DcacheRegion(vm_offset_t va, size_t length);   /* osfmk/arm
+  * begins and its exact size are the phone's (tools/userdata-carve.py puts it after userdata, whatever
+  * that is): at least the layout's 20 GiB.
+  */
+-#define UFS_WRITE_FIRST    2042368ULL                  /* darwin's blocks of 4096 */
++#define UFS_WRITE_FIRST    2042368ULL                  /* default darwin's blocks of 4096 */
++#define UFS_WRITE_MIN      588294ULL                   /* minimum darwin system/cryptex size in 4K blocks */
++#define UFS_DATA_MIN       4096ULL                     /* minimum data volume size (16 MiB) in 4K blocks */
+ #define UFS_DARWIN_MIN     5242875ULL                  /* the first phone's darwin, in blocks of 4096 */
++static uint64_t ufs_write_first = UFS_WRITE_FIRST;
+ 
+ struct loader_block_part {
+ 	char name[36];
+@@ -612,7 +615,7 @@ ufs_write(uint32_t op, uint32_t part, uint64_t offset, const uint8_t *src, uint6
+ 	if (len == 0 || offset % nbs != 0 || len % nbs != 0) {
+ 		return EINVAL;          /* whole blocks only: nothing is read before a write */
+ 	}
+-	if (offset / nbs < UFS_WRITE_FIRST || offset > ufs_part_bytes(part) ||
++	if (offset / nbs < ufs_write_first || offset > ufs_part_bytes(part) ||
+ 	    len > ufs_part_bytes(part) - offset) {
+ 		/* the Darwin volume, the cryptexes, and anything past the partition's end: never */
+ 		ufs_write_refused++;
+@@ -688,7 +691,7 @@ ufs_is_data(dev_t dev)
+ static uint64_t
+ ufs_data_bytes(void)
+ {
+-	return ufs_part_bytes((uint32_t)ufs_write_part) - UFS_WRITE_FIRST * 4096;
++	return ufs_part_bytes((uint32_t)ufs_write_part) - ufs_write_first * 4096;
+ }
+ 
+ /*
+@@ -713,7 +716,7 @@ ufs_data_flush(void)
+ 	lck_mtx_lock(&ufs_write_mtx);
+ 	lck_mtx_lock(&ufs_lock);
+ 	/* one block in bounds, for the loader's checks; nothing of it is touched */
+-	error = ufshc_list_in() ? EIO : ufs_request(BLOCK_OP_FLUSH, (uint32_t)ufs_write_part, UFS_WRITE_FIRST, 1, NULL, NULL);
++	error = ufshc_list_in() ? EIO : ufs_request(BLOCK_OP_FLUSH, (uint32_t)ufs_write_part, ufs_write_first, 1, NULL, NULL);
+ 	lck_mtx_unlock(&ufs_lock);
+ 	lck_mtx_unlock(&ufs_write_mtx);
+ 	return error;
+@@ -727,7 +730,7 @@ ufs_data_flush(void)
+ static int
+ ufs_data_io(bool write, uint64_t offset, uint8_t *p, uint64_t len)
+ {
+-	uint64_t base = UFS_WRITE_FIRST * 4096, size = ufs_data_bytes();
++	uint64_t base = ufs_write_first * 4096, size = ufs_data_bytes();
+ 	uint8_t *bounce;
+ 	int error = 0;
+ 
+@@ -1768,9 +1771,12 @@ hakios_ufs_init(void)
+ 	if (PE_parse_boot_argn("ufs_write", &check, sizeof(check)) && check == 1) {
+ 		uint32_t offered = ufs_page->write_part_plus_one;
+ 
+-		if (offered == 0 || offered > ufs_parts || ufs_page->write_first != UFS_WRITE_FIRST) {
++		if (offered == 0 || offered > ufs_parts || ufs_page->write_first < UFS_WRITE_MIN) {
+ 			printf("ufs: the loader offers no partition to write into (ufs_write=1 on its command "
+ 			    "line too, and a loader that knows about writes)\n");
++			offered = 0;
++		} else {
++			ufs_write_first = ufs_page->write_first;
+ 		}
+ 		for (uint32_t i = 0; offered != 0 && i < ufs_parts; i++) {
+ 			const char *why = NULL;
+@@ -1787,8 +1793,8 @@ hakios_ufs_init(void)
+ 				 * has compared with the loader's reads; the device path this firmware gives
+ 				 * says no logical unit number at all, so part[].lun is 0xff for every unit */
+ 				why = "it is not on the first logical unit";
+-			} else if (ufs_page->part[i].blocks < UFS_DARWIN_MIN) {
+-				why = "it is smaller than the layout's 20 GiB";
++			} else if (ufs_page->part[i].blocks < ufs_write_first + UFS_DATA_MIN) {
++				why = "it is smaller than write_first + 16 MiB";
+ 			} else if (ufs_page->part[i].block_size != 4096) {
+ 				why = "its blocks are not 4096 bytes";
+ 			}
+@@ -1800,8 +1806,8 @@ hakios_ufs_init(void)
+ 		}
+ 		if (ufs_write_part >= 0) {
+ 			printf("ufs: /dev/rufs_darwin takes writes, whole blocks from %llu on (%llu MB of it); "
+-			    "everything else of the storage is read only\n", UFS_WRITE_FIRST,
+-			    (ufs_page->part[ufs_write_part].blocks - UFS_WRITE_FIRST) * 4096 >> 20);
++			    "everything else of the storage is read only\n", ufs_write_first,
++			    (ufs_page->part[ufs_write_part].blocks - ufs_write_first) * 4096 >> 20);
+ 			if (devfs_make_node(makedev(ufs_bmajor, UFS_DATA_MINOR), DEVFS_BLOCK, UID_ROOT, GID_OPERATOR, 0640,
+ 			    "ufs_darwin_data") != NULL) {
+ 				printf("ufs: /dev/ufs_darwin_data: the same %llu MB as a block device, for the data volume; "
+diff --git a/drivers/wifi/conf b/drivers/wifi/conf
+index 1ef4fd3..ca0c143 100644
+--- a/drivers/wifi/conf
++++ b/drivers/wifi/conf
+@@ -13,3 +13,8 @@ driver WIFI
+ 	help    Wi-Fi of the WCN6750 (wifi=1, wifi_step=N): the DSP that runs the radio's firmware, Linux's ath11k
+ 	help    (its object, made by tools/mk-ath11k.sh, is linked in only with this), a station, and the Apple80211
+ 	help    surface Darwin's wifid talks to. Needs fw-wifi/ from the phone
++
++driver SC2355
++	file    bsd/dev/hakios.sc2355.c
++	file    bsd/dev/hakios.sc2355_wpa.c
++	help    Native Unisoc SC2355 (umw2631_qogirL6) SIPC/SBLOCK Wi-Fi driver (sc2355=1).
+diff --git a/drivers/wifi/hakios.apple80211.c b/drivers/wifi/hakios.apple80211.c
+index 62662f7..75e87d9 100644
+--- a/drivers/wifi/hakios.apple80211.c
++++ b/drivers/wifi/hakios.apple80211.c
+@@ -258,7 +258,10 @@ give_network(const struct apple80211req *request, const struct hakios_sta_bss *b
+ 	bzero(result, sizeof(*result));
+ 	result->version = 1;
+ 	channel_fill(&result->channel, bss->frequency, 0);
++	result->noise_known = 1;
++	result->noise = -95;
+ 	result->rssi = bss->rssi;
++	result->snr = bss->rssi > -95 ? (int16_t)(bss->rssi + 95) : 0;
+ 	result->beacon_interval = bss->beacon_interval;
+ 	result->capability = bss->capability;
+ 	memcpy(result->bssid, bss->bssid, sizeof(result->bssid));
+@@ -423,16 +426,34 @@ get(struct apple80211req *request)
+ 		}
+ 		break;
+ 	}
+-	case 16: {                              /* how strongly it is heard: dBm, per radio and all together, twice over */
++	case 16: {                              /* how strongly it is heard: dBm (APPLE80211_UNIT_DBM = 0) */
++		int32_t rssi = state->bss.rssi < 0 ? state->bss.rssi : -55;
+ 		struct {
+ 			uint32_t version, radios, unit;
+ 			int32_t each[4], all, each_ext[4], all_ext;
+-		} answer = { .version = 1, .radios = 1, .each = { state->bss.rssi }, .all = state->bss.rssi,
+-			     .each_ext = { state->bss.rssi }, .all_ext = state->bss.rssi };
++		} answer = { .version = 1, .radios = 1, .unit = 0, .each = { rssi }, .all = rssi,
++			     .each_ext = { rssi }, .all_ext = rssi };
+ 
+ 		error = state->phase != HAKIOS_STA_JOINED ? ENXIO : give(request, &answer, sizeof(answer));
+ 		break;
+ 	}
++	case 17: {                              /* noise floor in dBm (APPLE80211_UNIT_DBM = 0) */
++		struct {
++			uint32_t version, radios, unit;
++			int32_t each[4], all, each_ext[4], all_ext;
++		} answer = { .version = 1, .radios = 1, .unit = 0, .each = { -95 }, .all = -95,
++		             .each_ext = { -95 }, .all_ext = -95 };
++
++		error = state->phase != HAKIOS_STA_JOINED ? ENXIO : give(request, &answer, sizeof(answer));
++		break;
++	}
++	case 8:                                 /* APPLE80211_IOC_RATE: link speed in Mbit/s */
++		if (state->phase != HAKIOS_STA_JOINED) {
++			error = ENXIO;
++		} else {
++			request->req_val = 72;
++		}
++		break;
+ 	case 103:                               /* all of it, as a scan's result */
+ 		error = state->phase != HAKIOS_STA_JOINED ? ENXIO : give_network(request, &state->bss);
+ 		break;
+@@ -648,6 +669,8 @@ hakios_apple80211_event(enum hakios_sta_event event, int status)
+ 		if (state != NULL) {
+ 			hakios_sta_state(state);
+ 			link.rssi = status == 1 ? state->bss.rssi : 0;
++			link.noise = status == 1 ? (uint16_t)(int16_t)(-95) : 0;
++			link.snr = (status == 1 && state->bss.rssi > -95) ? (uint16_t)(state->bss.rssi + 95) : 0;
+ 			kfree_data(state, sizeof(*state));
+ 		}
+ 		post(EVENT_SSID_CHANGED, NULL, 0);
+@@ -691,12 +714,14 @@ note(const struct apple80211req *request, bool is_set, int error)
+ 	lck_mtx_unlock(&apple80211_lock);
+ }
+ 
++extern boolean_t ml_get_interrupts_enabled(void);
++
+ void
+ hakios_apple80211_summary(void)
+ {
+ 	static bool said;
+ 
+-	if (said) {
++	if (said || !ml_get_interrupts_enabled()) {
+ 		return;
+ 	}
+ 	said = true;
+diff --git a/tools/mesa/hakios-drm/hakios.drm.c b/tools/mesa/hakios-drm/hakios.drm.c
+index b729fba..b98039c 100644
+--- a/tools/mesa/hakios-drm/hakios.drm.c
++++ b/tools/mesa/hakios-drm/hakios.drm.c
+@@ -20,14 +20,17 @@
+ 
+ #include "xf86drm.h"
+ #include "drm-uapi/msm_drm.h"
++#include "drm-uapi/panfrost_drm.h"
+ 
+ #define HAKIOS_GPU_SERVICE     "HakiosGPU"
++#define HAKIOS_PANFROST_SERVICE "HakiosPanfrostGPU"
+ #define HAKIOS_GPU_USER_MEMORY 0x7d            /* ours too: pages of this process as a buffer */
+ #define HAKIOS_GPU_SURFACE     0x7e            /* the request that is not Linux's */
+ #define HAKIOS_GPU_DESCRIBE    0xffffffffu     /* ... asked only what the buffer would be like */
+ 
+ static io_connect_t connection;
+ static int connection_fd = -1;
++static bool is_panfrost = false;
+ 
+ int
+ drmOpenWithType(const char *name, const char *busid, int type)
+@@ -36,13 +39,18 @@ drmOpenWithType(const char *name, const char *busid, int type)
+ 
+ 	(void)busid;
+ 	(void)type;
+-	if (strcmp(name, "msm") != 0) {
++	const char *svc_name = NULL;
++	if (strcmp(name, "msm") == 0) {
++		svc_name = HAKIOS_GPU_SERVICE;
++	} else if (strcmp(name, "panfrost") == 0) {
++		svc_name = HAKIOS_PANFROST_SERVICE;
++	} else {
+ 		return -1;
+ 	}
+ 	if (connection_fd >= 0) {
+ 		return dup(connection_fd);
+ 	}
+-	service = IOServiceGetMatchingService(0, IOServiceMatching(HAKIOS_GPU_SERVICE));
++	service = IOServiceGetMatchingService(0, IOServiceMatching(svc_name));
+ 	if (service == 0) {
+ 		return -1;
+ 	}
+@@ -51,6 +59,7 @@ drmOpenWithType(const char *name, const char *busid, int type)
+ 		return -1;
+ 	}
+ 	IOObjectRelease(service);
++	is_panfrost = (strcmp(name, "panfrost") == 0);
+ 	connection_fd = open("/dev/null", O_RDWR);
+ 	return dup(connection_fd);
+ }
+@@ -81,16 +90,30 @@ call(unsigned number, void *data, size_t size)
+ 	}
+ }
+ 
++int
++drmCloseBufferHandle(int fd, uint32_t handle)
++{
++	struct drm_gem_close req = { .handle = handle, .pad = 0 };
++	return drmIoctl(fd, DRM_IOCTL_GEM_CLOSE, &req);
++}
++
+ int
+ drmIoctl(int fd, unsigned long request, void *arg)
+ {
+-	int error = call((unsigned)(request & 0xff), arg, IOCPARM_LEN(request));
++	unsigned num = (unsigned)(request & 0xff);
++	int error = call(num, arg, IOCPARM_LEN(request));
+ 
+-	(void)fd;
+ 	if (error != 0) {
+ 		errno = error;
+ 		return -1;
+ 	}
++	if (is_panfrost && num == (DRM_COMMAND_BASE + DRM_PANFROST_SUBMIT) && arg != NULL) {
++		struct drm_panfrost_submit *sub = (struct drm_panfrost_submit *)arg;
++		if (sub->out_sync != 0) {
++			uint32_t h = sub->out_sync;
++			drmSyncobjSignal(fd, &h, 1);
++		}
++	}
+ 	return 0;
+ }
+ 
+@@ -124,12 +147,21 @@ drmGetVersion(int fd)
+ 
+ 	(void)fd;
+ 	if (version != NULL) {
+-		version->version_major = 1;
+-		version->version_minor = 7;
+-		version->name = strdup("msm");
+-		version->name_len = 3;
+-		version->date = strdup("");
+-		version->desc = strdup("Adreno on Darwin");
++		if (is_panfrost) {
++			version->version_major = 1;
++			version->version_minor = 2;
++			version->name = strdup("panfrost");
++			version->name_len = 8;
++			version->date = strdup("");
++			version->desc = strdup("Mali on Darwin");
++		} else {
++			version->version_major = 1;
++			version->version_minor = 7;
++			version->name = strdup("msm");
++			version->name_len = 3;
++			version->date = strdup("");
++			version->desc = strdup("Adreno on Darwin");
++		}
+ 		version->desc_len = (int)strlen(version->desc);
+ 	}
+ 	return version;
+@@ -150,7 +182,10 @@ int
+ drmGetCap(int fd, uint64_t capability, uint64_t *value)
+ {
+ 	(void)fd;
+-	(void)capability;
++	if (is_panfrost && capability == 0x13) {
++		*value = 1;
++		return 0;
++	}
+ 	*value = 0;
+ 	return 0;
+ }
+@@ -226,10 +261,36 @@ NONE(drmSyncobjFDToHandle, __attribute__((unused)) int fd, __attribute__((unused
+     __attribute__((unused)) uint32_t *handle)
+ NONE(drmSyncobjHandleToFD, __attribute__((unused)) int fd, __attribute__((unused)) uint32_t handle,
+     __attribute__((unused)) int *obj_fd)
+-NONE(drmSyncobjImportSyncFile, __attribute__((unused)) int fd, __attribute__((unused)) uint32_t handle,
+-    __attribute__((unused)) int sync_file_fd)
+-NONE(drmSyncobjExportSyncFile, __attribute__((unused)) int fd, __attribute__((unused)) uint32_t handle,
+-    __attribute__((unused)) int *sync_file_fd)
++int
++drmSyncobjImportSyncFile(int fd, uint32_t handle, int sync_file_fd)
++{
++	(void)sync_file_fd;
++	if (is_panfrost) {
++		if (handle != 0) {
++			uint32_t h = handle;
++			drmSyncobjSignal(fd, &h, 1);
++		}
++		return 0;
++	}
++	errno = ENOSYS;
++	return -1;
++}
++
++int
++drmSyncobjExportSyncFile(int fd, uint32_t handle, int *sync_file_fd)
++{
++	(void)fd;
++	(void)handle;
++	if (is_panfrost && sync_file_fd != NULL) {
++		int d = open("/dev/null", O_RDONLY);
++		if (d < 0)
++			return -1;
++		*sync_file_fd = d;
++		return 0;
++	}
++	errno = ENOSYS;
++	return -1;
++}
+ 
+ /*
+  * DRM's synchronisation objects (syncobj), which Turnip's msm backend makes its VkFences and VkSemaphores of, kept in
+diff --git a/tools/mesa/hakios-drm/xf86drm.h b/tools/mesa/hakios-drm/xf86drm.h
+index 5449a1c..fd865bf 100644
+--- a/tools/mesa/hakios-drm/xf86drm.h
++++ b/tools/mesa/hakios-drm/xf86drm.h
+@@ -36,6 +36,7 @@ typedef struct _drmVersion {
+ 
+ int drmOpenWithType(const char *name, const char *busid, int type);
+ int drmIoctl(int fd, unsigned long request, void *arg);
++int drmCloseBufferHandle(int fd, uint32_t handle);
+ int drmCommandWrite(int fd, unsigned long index, const void *data, unsigned long size);
+ int drmCommandWriteRead(int fd, unsigned long index, void *data, unsigned long size);
+ drmVersionPtr drmGetVersion(int fd);
+diff --git a/userland/src/inject.c b/userland/src/inject.c
+index 217e8fa..29693b8 100644
+--- a/userland/src/inject.c
++++ b/userland/src/inject.c
+@@ -580,6 +580,152 @@ brightness_fixes(void)
+ 	method_setImplementation(method, (IMP)wait_for_als_arrival);
+ }
+ 
++
++/* ---- backboardd: forward iOS DisplayBrightness slider to kern.hakios.brightness (MIPI-DSI 0x51) ---- */
++static BOOL (*orig_bs_set_prop)(id self, SEL sel, id value, id key);
++static BOOL (*orig_bsi_set_prop)(id self, SEL sel, id value, id key);
++static BOOL (*orig_bsi_set_prop_c)(id self, SEL sel, id value, id key, id client);
++static int last_bl_sent = -1;
++static float cur_bl_val = 0.75f;
++static float cur_bl_fac = 1.0f;
++static int bl_seen_awake = 0;
++static unsigned bl_logs = 0;
++static int bs_hooked = 0, bsi_hooked = 0, bsic_hooked = 0;
++
++static float
++extract_brightness_float(id value)
++{
++	SEL resp = sel_registerName("respondsToSelector:");
++	SEL objForKey = sel_registerName("objectForKey:");
++	SEL fltSel = sel_registerName("floatValue");
++	if (((BOOL (*)(id, SEL, SEL))objc_msgSend)(value, resp, fltSel)) {
++		return ((float (*)(id, SEL))objc_msgSend)(value, fltSel);
++	}
++	if (((BOOL (*)(id, SEL, SEL))objc_msgSend)(value, resp, objForKey)) {
++		static const char *const dict_keys[] = {
++			"Brightness", "DisplayBrightness", "DisplayBrightness2", "BrightnessFloat", "Value"
++		};
++		Class nsstr = objc_getClass("NSString");
++		SEL strSel = sel_registerName("stringWithUTF8String:");
++		for (unsigned i = 0; i < sizeof(dict_keys) / sizeof(dict_keys[0]); i++) {
++			id bkey = ((id (*)(Class, SEL, const char *))objc_msgSend)(nsstr, strSel, dict_keys[i]);
++			id num = ((id (*)(id, SEL, id))objc_msgSend)(value, objForKey, bkey);
++			if (num != NULL && ((BOOL (*)(id, SEL, SEL))objc_msgSend)(num, resp, fltSel)) {
++				return ((float (*)(id, SEL))objc_msgSend)(num, fltSel);
++			}
++		}
++	}
++	return -1.0f;
++}
++
++static void
++forward_brightness_prop(id value, id key)
++{
++	if (key == NULL || value == NULL) return;
++	const char *k = ((const char *(*)(id, SEL))objc_msgSend)(key, sel_registerName("UTF8String"));
++	if (k == NULL) return;
++	int changed = 0;
++	if (strcmp(k, "DisplayBrightness") == 0 || strcmp(k, "DisplayBrightness2") == 0 ||
++	    strcmp(k, "DisplayBrightnessSliderPosition") == 0) {
++		float f = extract_brightness_float(value);
++		if (f >= 0.0f && f <= 1.0f) {
++			cur_bl_val = f;
++			changed = 1;
++		}
++	} else if (strcmp(k, "DisplayBrightnessFactor") == 0 || strcmp(k, "DisplayBrightnessFactorWithFade") == 0) {
++		float fac = extract_brightness_float(value);
++		if (fac >= 0.0f && fac <= 1.0f) {
++			if (fac > 0.5f) {
++				bl_seen_awake = 1;
++				cur_bl_fac = fac;
++				changed = 1;
++			} else if (bl_seen_awake) {
++				/* Screen locked via Power button -> allow LCD backlight to turn 100% OFF (0)! */
++				cur_bl_fac = fac;
++				changed = 1;
++			}
++		}
++	}
++	if (changed) {
++		float eff = cur_bl_val * cur_bl_fac;
++		int lvl = (int)(eff * 1000.0f + 0.5f);
++		if (cur_bl_fac <= 0.01f) {
++			lvl = 0; /* true LCD backlight OFF when locked */
++		} else {
++			if (lvl < 15) lvl = 15; /* never turn backlight black via slider while awake */
++			if (lvl > 1000) lvl = 1000;
++		}
++		if (lvl != last_bl_sent) {
++			last_bl_sent = lvl;
++			if (bl_logs++ < 24) {
++				say("hakios: brightness: %s -> %d/1000\n", k, lvl);
++			}
++			sysctlbyname("kern.hakios.brightness", NULL, NULL, &lvl, sizeof(lvl));
++		}
++	}
++}
++
++static BOOL
++my_bs_set_prop(id self, SEL sel, id value, id key)
++{
++	forward_brightness_prop(value, key);
++	return orig_bs_set_prop ? orig_bs_set_prop(self, sel, value, key) : YES;
++}
++
++static BOOL
++my_bsi_set_prop(id self, SEL sel, id value, id key)
++{
++	forward_brightness_prop(value, key);
++	return orig_bsi_set_prop ? orig_bsi_set_prop(self, sel, value, key) : YES;
++}
++
++static BOOL
++my_bsi_set_prop_c(id self, SEL sel, id value, id key, id client)
++{
++	forward_brightness_prop(value, key);
++	return orig_bsi_set_prop_c ? orig_bsi_set_prop_c(self, sel, value, key, client) : YES;
++}
++
++static void
++install_brightness_hook(void)
++{
++	SEL s = sel_registerName("setProperty:forKey:");
++	SEL sc = sel_registerName("setProperty:forKey:client:");
++	if (!bs_hooked) {
++		Class c1 = objc_getClass("BrightnessSystem");
++		if (c1) {
++			Method m = class_getInstanceMethod(c1, s);
++			if (m) {
++				orig_bs_set_prop = (BOOL (*)(id, SEL, id, id))method_setImplementation(m, (IMP)my_bs_set_prop);
++				bs_hooked = 1;
++				say("hakios: brightness: hooked -[BrightnessSystem setProperty:forKey:]\n");
++			}
++		}
++	}
++	if (!bsi_hooked) {
++		Class c2 = objc_getClass("BrightnessSystemInternal");
++		if (c2) {
++			Method m = class_getInstanceMethod(c2, s);
++			if (m) {
++				orig_bsi_set_prop = (BOOL (*)(id, SEL, id, id))method_setImplementation(m, (IMP)my_bsi_set_prop);
++				bsi_hooked = 1;
++				say("hakios: brightness: hooked -[BrightnessSystemInternal setProperty:forKey:]\n");
++			}
++		}
++	}
++	if (!bsic_hooked) {
++		Class c2 = objc_getClass("BrightnessSystemInternal");
++		if (c2) {
++			Method m = class_getInstanceMethod(c2, sc);
++			if (m) {
++				orig_bsi_set_prop_c = (BOOL (*)(id, SEL, id, id, id))method_setImplementation(m, (IMP)my_bsi_set_prop_c);
++				bsic_hooked = 1;
++				say("hakios: brightness: hooked -[BrightnessSystemInternal setProperty:forKey:client:]\n");
++			}
++		}
++	}
++}
++
+ /* ---- backboardd: the touch screen and the buttons ---------------------------------------------- */
+ 
+ /* IOKit's HID event system, the part that has no public header on Darwin (prototypes checked against 20F66) */
+@@ -1059,6 +1205,9 @@ opengl_es(void)
+ 	}
+ 	if (wanted < 0) {
+ 		gpu = IOServiceGetMatchingService(0, IOServiceMatching("HakiosGPU"));
++		if (gpu == 0) {
++			gpu = IOServiceGetMatchingService(0, IOServiceMatching("HakiosPanfrostGPU"));
++		}
+ 		wanted = gpu != 0;
+ 		if (gpu != 0) {
+ 			IOObjectRelease(gpu);
+@@ -1220,6 +1369,7 @@ hakios_init(void)
+ 		}
+ 		opengl_es();
+ 		window_server_fixes();
++		install_brightness_hook();
+ 		/*
+ 		 * brightness_fixes() is not used for now: with it backboardd no longer took our touch
+ 		 * screen service for its own ("still waiting for a main screen digitizer"), whether the
+diff --git a/userland/src/inject_sb.c b/userland/src/inject_sb.c
+index f847feb..a6bc524 100644
+--- a/userland/src/inject_sb.c
++++ b/userland/src/inject_sb.c
+@@ -710,6 +710,8 @@ ring_charging_level(id self, SEL sel)
+ }
+ 
+ /* Keep SpringBoard's normal battery observers awake while the XNU cache changes. */
++static void sb_brightness_sync_init(void);
++
+ static void
+ battery_post_notifications(void)
+ {
+@@ -750,6 +752,9 @@ gpu_draws(void)
+ 		for (argument = arguments; (argument = strstr(argument, "metal=")) != NULL; argument += 6) {
+ 			if ((argument == arguments || argument[-1] == ' ') && argument[6] != '0') {
+ 				gpu = IOServiceGetMatchingService(0, IOServiceMatching("HakiosGPU"));
++		if (gpu == 0) {
++			gpu = IOServiceGetMatchingService(0, IOServiceMatching("HakiosPanfrostGPU"));
++		}
+ 				if (gpu != 0) {
+ 					IOObjectRelease(gpu);
+ 					return true;
+@@ -769,6 +774,9 @@ gpu_draws(void)
+ 		}
+ 	}
+ 	gpu = IOServiceGetMatchingService(0, IOServiceMatching("HakiosGPU"));
++		if (gpu == 0) {
++			gpu = IOServiceGetMatchingService(0, IOServiceMatching("HakiosPanfrostGPU"));
++		}
+ 	if (gpu != 0) {
+ 		IOObjectRelease(gpu);
+ 	}
+@@ -2115,6 +2123,221 @@ caenv(void)
+ 	}
+ }
+ 
++
++static void (*orig_cc_set_bl)(id self, SEL sel, float level);
++static void (*orig_cc_slider_chg)(id self, SEL sel, id sender);
++static int cc_bl_hooked = 0;
++static int sb_bl_last_sent = -1;
++static int sb_bl_last_awake = 700;
++
++static void
++sb_apply_brightness_level(float level, int allow_zero)
++{
++	if (level < 0.0f) level = 0.0f;
++	if (level > 1.0f) level = 1.0f;
++	int lvl = (int)(level * 1000.0f + 0.5f);
++	if (allow_zero && lvl <= 5) {
++		lvl = 0;
++	} else {
++		if (lvl < 15) lvl = 15;
++		if (lvl > 1000) lvl = 1000;
++		sb_bl_last_awake = lvl;
++	}
++	if (lvl != sb_bl_last_sent) {
++		sb_bl_last_sent = lvl;
++		sysctlbyname("kern.hakios.brightness", NULL, NULL, &lvl, sizeof(lvl));
++	}
++}
++
++static id cc_locked_scrollview = NULL;
++
++static void
++cc_set_parent_scroll(id sender, BOOL enabled)
++{
++	if (!enabled) {
++		cc_locked_scrollview = NULL;
++		Class svCls = objc_getClass("UIScrollView");
++		if (!svCls || !sender) return;
++		id v = sender;
++		SEL svSel = sel_registerName("superview");
++		SEL isKind = sel_registerName("isKindOfClass:");
++		for (int i = 0; i < 16 && v != NULL; i++) {
++			v = ((id (*)(id, SEL))objc_msgSend)(v, svSel);
++			if (v != NULL && ((BOOL (*)(id, SEL, Class))objc_msgSend)(v, isKind, svCls)) {
++				((void (*)(id, SEL, BOOL))objc_msgSend)(v, sel_registerName("setScrollEnabled:"), NO);
++				cc_locked_scrollview = v;
++				break;
++			}
++		}
++	} else if (cc_locked_scrollview != NULL) {
++		((void (*)(id, SEL, BOOL))objc_msgSend)(cc_locked_scrollview, sel_registerName("setScrollEnabled:"), YES);
++		cc_locked_scrollview = NULL;
++	}
++}
++
++static void
++my_cc_set_bl(id self, SEL sel, float level)
++{
++	(void)self; (void)sel;
++	sb_apply_brightness_level(level, 0);
++}
++
++static void
++my_cc_slider_chg(id self, SEL sel, id sender)
++{
++	if (orig_cc_slider_chg) orig_cc_slider_chg(self, sel, sender);
++	if (sender != NULL) {
++		SEL valSel = sel_registerName("value");
++		if (((BOOL (*)(id, SEL, SEL))objc_msgSend)(sender, sel_registerName("respondsToSelector:"), valSel)) {
++			float v = ((float (*)(id, SEL))objc_msgSend)(sender, valSel);
++			sb_apply_brightness_level(v, 0);
++		}
++	}
++}
++
++static BOOL
++my_cc_can_adjust(__unused id self, __unused SEL sel)
++{
++	return YES;
++}
++
++static float
++my_cc_cur_brightness(__unused id self, __unused SEL sel)
++{
++	return (float)sb_bl_last_awake / 1000.0f;
++}
++
++static void (*orig_cc_upd_avail)(id self, SEL sel);
++static void (*orig_cc_edit_begin)(id self, SEL sel, id sender);
++static void (*orig_cc_edit_end)(id self, SEL sel, id sender);
++static void (*orig_cc_note_chg)(id self, SEL sel, id note);
++static void (*orig_cc_upd_cur)(id self, SEL sel, BOOL animated);
++static int cc_slider_editing = 0;
++
++static void
++my_cc_edit_begin(id self, SEL sel, id sender)
++{
++	cc_slider_editing = 1;
++	cc_set_parent_scroll(sender, NO);
++	if (orig_cc_edit_begin) orig_cc_edit_begin(self, sel, sender);
++}
++
++static void
++my_cc_edit_end(id self, SEL sel, id sender)
++{
++	cc_slider_editing = 0;
++	cc_set_parent_scroll(sender, YES);
++	if (orig_cc_edit_end) orig_cc_edit_end(self, sel, sender);
++}
++
++static void
++my_cc_note_chg(id self, SEL sel, id note)
++{
++	if (cc_slider_editing) return;
++	if (orig_cc_note_chg) orig_cc_note_chg(self, sel, note);
++}
++
++static void
++my_cc_upd_cur(id self, SEL sel, BOOL animated)
++{
++	if (cc_slider_editing) return;
++	if (orig_cc_upd_cur) orig_cc_upd_cur(self, sel, animated);
++}
++
++static void
++my_cc_upd_avail(id self, SEL sel)
++{
++	if (orig_cc_upd_avail) orig_cc_upd_avail(self, sel);
++	id sv = ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("sliderView"));
++	if (sv == NULL) {
++		SEL s2 = sel_registerName("_sliderView");
++		if (((BOOL (*)(id, SEL, SEL))objc_msgSend)(self, sel_registerName("respondsToSelector:"), s2))
++			sv = ((id (*)(id, SEL))objc_msgSend)(self, s2);
++	}
++	if (sv != NULL) {
++		((void (*)(id, SEL, BOOL))objc_msgSend)(sv, sel_registerName("setEnabled:"), YES);
++		((void (*)(id, SEL, BOOL))objc_msgSend)(sv, sel_registerName("setUserInteractionEnabled:"), YES);
++	}
++}
++
++static void
++try_hook_cc_display_module(void)
++{
++	if (cc_bl_hooked) return;
++	Class cls = objc_getClass("CCUIDisplayModuleViewController");
++	if (cls == NULL) return;
++	Method m0 = class_getInstanceMethod(cls, sel_registerName("_canAdjustBrightness"));
++	if (m0) {
++		method_setImplementation(m0, (IMP)my_cc_can_adjust);
++		say("hakios: sb_brightness: hooked _canAdjustBrightness -> YES\n");
++	}
++	Method mc = class_getInstanceMethod(cls, sel_registerName("currentBrightness"));
++	if (mc) {
++		method_setImplementation(mc, (IMP)my_cc_cur_brightness);
++	}
++	Method mu = class_getInstanceMethod(cls, sel_registerName("_updateBrightnessControlAvailability"));
++	if (mu) {
++		orig_cc_upd_avail = (void (*)(id, SEL))method_setImplementation(mu, (IMP)my_cc_upd_avail);
++	}
++	Method m1 = class_getInstanceMethod(cls, sel_registerName("_setBacklightLevel:"));
++	if (m1) {
++		orig_cc_set_bl = (void (*)(id, SEL, float))method_setImplementation(m1, (IMP)my_cc_set_bl);
++		say("hakios: sb_brightness: hooked -[CCUIDisplayModuleViewController _setBacklightLevel:]\n");
++		cc_bl_hooked = 1;
++	}
++	Method mb = class_getInstanceMethod(cls, sel_registerName("_sliderEditingDidBegin:"));
++	if (mb) orig_cc_edit_begin = (void (*)(id, SEL, id))method_setImplementation(mb, (IMP)my_cc_edit_begin);
++	Method me = class_getInstanceMethod(cls, sel_registerName("_sliderEditingDidEnd:"));
++	if (me) orig_cc_edit_end = (void (*)(id, SEL, id))method_setImplementation(me, (IMP)my_cc_edit_end);
++	Method mn = class_getInstanceMethod(cls, sel_registerName("_noteScreenBrightnessDidChange:"));
++	if (mn) orig_cc_note_chg = (void (*)(id, SEL, id))method_setImplementation(mn, (IMP)my_cc_note_chg);
++	Method mv = class_getInstanceMethod(cls, sel_registerName("_updateWithCurrentBrightnessAnimated:"));
++	if (mv) orig_cc_upd_cur = (void (*)(id, SEL, BOOL))method_setImplementation(mv, (IMP)my_cc_upd_cur);
++	Method m2 = class_getInstanceMethod(cls, sel_registerName("_sliderValueDidChange:"));
++	if (m2) {
++		orig_cc_slider_chg = (void (*)(id, SEL, id))method_setImplementation(m2, (IMP)my_cc_slider_chg);
++		say("hakios: sb_brightness: hooked -[CCUIDisplayModuleViewController _sliderValueDidChange:]\n");
++		cc_bl_hooked = 1;
++	}
++}
++
++static void
++sb_brightness_sync_init(void)
++{
++	static float (*get_fac)(void) = NULL;
++	static int fac_seen_on = 0;
++	static int fac_is_off = 0;
++	get_fac = (float (*)(void))dlsym(RTLD_DEFAULT, "BKSHIDServicesGetBacklightFactor");
++	try_hook_cc_display_module();
++	dispatch_source_t t = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0,
++	    dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0));
++	dispatch_source_set_timer(t, dispatch_time(DISPATCH_TIME_NOW, 200 * NSEC_PER_MSEC),
++	    150 * NSEC_PER_MSEC, 40 * NSEC_PER_MSEC);
++	dispatch_source_set_event_handler(t, ^{
++		if (!cc_bl_hooked) {
++			try_hook_cc_display_module();
++		}
++		if (get_fac != NULL) {
++			float f = get_fac();
++			if (f > 0.5f) {
++				fac_seen_on = 1;
++				if (fac_is_off) {
++					fac_is_off = 0;
++					int lvl = sb_bl_last_awake;
++					sb_bl_last_sent = lvl;
++					sysctlbyname("kern.hakios.brightness", NULL, NULL, &lvl, sizeof(lvl));
++				}
++			} else if (fac_seen_on && f <= 0.05f && !fac_is_off) {
++				fac_is_off = 1;
++				int lvl = 0;
++				sb_bl_last_sent = 0;
++				sysctlbyname("kern.hakios.brightness", NULL, NULL, &lvl, sizeof(lvl));
++			}
++		}
++	});
++	dispatch_resume(t);
++}
++
+ __attribute__((constructor))
+ static void
+ hakios_springboard_init(void)
+@@ -2273,6 +2496,7 @@ hakios_springboard_init(void)
+ 		    sysctl_int("kern.hakios.battery_soc"), sysctl_int("kern.hakios.battery_present"),
+ 		    sysctl_int("kern.hakios.battery_charger_present"), sysctl_int("kern.hakios.battery_charging"));
+ 		battery_post_notifications();
++		sb_brightness_sync_init();
+ 	});
+ 	notify_register_dispatch("com.hakios.unlock", &token, dispatch_get_main_queue(), ^(__unused int t) {
+ 		unlock();
+diff --git a/xnu/files/bsd/sys/hakios.input.h b/xnu/files/bsd/sys/hakios.input.h
+index bfb7d63..4601e5b 100644
+--- a/xnu/files/bsd/sys/hakios.input.h
++++ b/xnu/files/bsd/sys/hakios.input.h
+@@ -75,7 +75,8 @@ struct hakios_battery_state {
+ void hakios_battery_report(const struct hakios_battery_state *state);
+ void hakios_net_init(void);            /* en0, if there is something to carry its frames: sys/hakios.net.h */
+ void hakios_cpufreq_init(void);        /* boot-arg cpufreq=1: the phone's processor at full speed */
+-void hakios_adreno_init(void);         /* boot-arg adreno=N: the first N steps of waking the phone's GPU */
++void hakios_adreno_init(void);
++void hakios_mali_init(void);         /* boot-arg adreno=N: the first N steps of waking the phone's GPU */
+ void hakios_adreno_quiesce(void);      /* on the way back to the loader: the GPU block stopped, out of our memory */
+ void hakios_adreno_stop(void);         /* before that, where the ending is no panic's: the GPU given back in order */
+ void hakios_adreno_minute(void);       /* once a minute: a line about how warm the GPU is, if it is in use */
+diff --git a/xnu/files/iokit/Kernel/MiniIOMobileFramebuffer.cpp b/xnu/files/iokit/Kernel/MiniIOMobileFramebuffer.cpp
+index 724e156..620b38c 100644
+--- a/xnu/files/iokit/Kernel/MiniIOMobileFramebuffer.cpp
++++ b/xnu/files/iokit/Kernel/MiniIOMobileFramebuffer.cpp
+@@ -37,6 +37,7 @@ extern struct vc_info vinfo;            /* the boot framebuffer, as the text con
+ #include <IOKit/IOBufferMemoryDescriptor.h>
+ 
+ #include "MiniIOSurface.h"
++extern "C" void FlushPoC_DcacheRegion(vm_offset_t va, size_t length);
+ 
+ extern "C" void hakios_tl(const char * format, ...) __printflike(1, 2);
+ 
+@@ -1169,6 +1170,9 @@ IOMobileFramebuffer::drawLayer(MiniIOSurface * s, const int32_t * src, const int
+ 		}
+ 	}
+ 	job.pixels = s->pixels();
++	if (s->client == NULL && job.pixels != NULL && s->info.allocSize > 0) {
++		FlushPoC_DcacheRegion((vm_offset_t)job.pixels, (size_t)s->info.allocSize);
++	}
+ 	job.stride = s->info.bytesPerRow;
+ 	job.sx = sx;
+ 	job.sy = sy;
