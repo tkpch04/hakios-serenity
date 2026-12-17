@@ -1,4 +1,4 @@
-# Audio Status — Redmi A5 (`serenity`, Unisoc T7250 / UMS9230E)
+# Audio Status - Redmi A5 (`serenity`, Unisoc T7250 / UMS9230E)
 
 **Status: WORKING (live verified on silicon in iOS 16.5)**
 

@@ -1,8 +1,8 @@
-# HakiOS — Xiaomi Redmi A5 (`serenity`)
+# HakiOS - Xiaomi Redmi A5 (`serenity`)
 
 > **First community HakiOS (Darwin 22.5 / iOS 16.5) port on a Unisoc SoC with full ARM Mali-G57 GPU hardware acceleration, native SC2355 Wi-Fi, and native AGDSP audio.**
 
-This repository contains the complete device-specific source tree — bare-metal chainloader (`sprdloader`), custom XNU kernel drivers, Mesa/Panfrost Darwin patches, kernel config, and image/chainboot tooling — to run **HakiOS (Darwin 22.5.0 / `xnu-8796.121.2`, iOS 16.5)** on the **Xiaomi Redmi A5 (`25028RN03A`, codename `serenity`)** powered by the **Unisoc T7250 (`UMS9230E`, T615 rebrand)** and **ARM Mali-G57 MC1**.
+This repository contains the complete device-specific source tree - bare-metal chainloader (`sprdloader`), custom XNU kernel drivers, Mesa/Panfrost Darwin patches, kernel config, and image/chainboot tooling - to run **HakiOS (Darwin 22.5.0 / `xnu-8796.121.2`, iOS 16.5)** on the **Xiaomi Redmi A5 (`25028RN03A`, codename `serenity`)** powered by the **Unisoc T7250 (`UMS9230E`, T615 rebrand)** and **ARM Mali-G57 MC1**.
 
 ---
 
@@ -36,8 +36,8 @@ This repository contains the complete device-specific source tree — bare-metal
 | **Haptics / Buzzer** | **Working** | SC2730 PMIC vibra / buzzer |
 | **Battery & Charging** | **Working** | SC2730 FGU/ADC battery percentage, voltage, charging state, and RTC |
 | **USB Networking** | **Working** | Optional Unisoc MUSB gadget networking (`drivers/net/hakios.musb_net.c`) |
-| **Bluetooth** | Not implemented | — |
-| **Cellular / Modem** | Not implemented | — |
+| **Bluetooth** | Not implemented | - |
+| **Cellular / Modem** | Not implemented | - |
 
 ---
 
