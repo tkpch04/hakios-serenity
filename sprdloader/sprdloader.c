@@ -1855,7 +1855,7 @@ void sprdloader_main(uint64_t dtb)
 	fbcon_init(FB_DEFAULT_BASE, PANEL_PITCH, 32, 2);
 	fb_rect(0, 0, PANEL_W, PANEL_H, 0xff001020u);
 	fbc.fg = 0xff40ff80u;
-	out("== HakiOS / XNU on Redmi A5 (serenity) ==\n");
+	out("== HakiOS / XNU on Redmi A5 (serenity) | Port by Timothy Kenneth ==\n");
 	fbc.fg = 0xffffffffu;
 	fbc.scale = 1;
 
