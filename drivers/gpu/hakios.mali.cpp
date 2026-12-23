@@ -382,6 +382,9 @@ HakiosPanfrostGPUUserClient::surfaceBuffer(struct hakios_surface * request)
 		}
 	}
 	if (b != NULL) {
+		if (b->kernel != NULL) {
+			FlushPoC_DcacheRegion((vm_offset_t)b->kernel, (size_t)b->size);
+		}
 		memory->release();
 		MiniIOSurfaceDrop(s);
 		return kIOReturnSuccess;
@@ -537,8 +540,10 @@ HakiosPanfrostGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodA
 		 * Every buffer the chain names: flush CPU cache to PoC/RAM before submitting
 		 * so the GPU reads the descriptors and vertex data rather than stale cache lines.
 		 */
-		/* Regular BOs are Write-Combine (no flush needed). Only flush CPU-cached IOSurfaces whose CPU seed changed. */
-		for (uint32_t i = 0; r.submit.jc != 0 && i < r.submit.bo_handle_count && i < 1024; i += 64) {
+		/* Regular BOs are Write-Combine (no flush needed). Flush CPU-cached IOSurfaces before Mali DMA. */
+		struct mali_buffer * surf_bos[64];
+		uint32_t surf_count = 0;
+		for (uint32_t i = 0; r.submit.jc != 0 && i < r.submit.bo_handle_count && i < 4096; i += 64) {
 			uint32_t handles[64];
 			uint32_t n = r.submit.bo_handle_count - i < 64 ? r.submit.bo_handle_count - i : 64;
 			if (copyin((user_addr_t)(r.submit.bo_handles + i * sizeof(uint32_t)), handles, n * sizeof(uint32_t)) != 0) {
@@ -547,10 +552,10 @@ HakiosPanfrostGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodA
 			for (uint32_t k = 0; k < n; k++) {
 				struct mali_buffer * sb = buffer(handles[k]);
 				if (sb != NULL && sb->surface != NULL && sb->kernel != NULL) {
-					uint32_t cur_seed = sb->surface->shared()->seed;
-					if (cur_seed != sb->seed) {
-						sb->seed = cur_seed;
-						FlushPoC_DcacheRegion((vm_offset_t)sb->kernel, (size_t)sb->size);
+					sb->seed = sb->surface->shared()->seed;
+					FlushPoC_DcacheRegion((vm_offset_t)sb->kernel, (size_t)sb->size);
+					if (surf_count < 64) {
+						surf_bos[surf_count++] = sb;
 					}
 				}
 			}
@@ -583,6 +588,10 @@ HakiosPanfrostGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodA
 
 		if (r.submit.jc != 0) {
 			status = hakios_mali_submit(r.submit.jc, r.submit.requirements & PANFROST_JD_REQ_FS);
+			/* Invalidate CPU cache lines for GPU-touched IOSurfaces so CPU/display never reads stale data */
+			for (uint32_t s_i = 0; s_i < surf_count; s_i++) {
+				FlushPoC_DcacheRegion((vm_offset_t)surf_bos[s_i]->kernel, (size_t)surf_bos[s_i]->size);
+			}
 		}
 		if (status != 0) {
 			fFailed++;

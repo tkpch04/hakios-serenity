@@ -330,9 +330,9 @@ static void __attribute__((noreturn)) reset_board(void)
 		adi_write16(0x0060u, 0xe551u); /* WDG_LOCK unlock */
 		adi_write16(0x0048u, 0x000au); /* restore U-Boot WDG_CTRL */
 		adi_write16(0x0060u, 0x0000u); /* WDG_LOCK lock */
-		if (adi_read16(0x1bacu, &rst)) {
-			adi_write16(0x1bacu, (uint16_t)((rst & ~0xffu) | 0x40u));
-			adi_read16(0x1bacu, &rst); /* barrier: wait for ADI write to land */
+		if (adi_read16(SC2730_RST_STATUS, &rst)) {
+			adi_write16(SC2730_RST_STATUS, (uint16_t)((rst & ~0xffu) | HWRST_STATUS_NORMAL));
+			adi_read16(SC2730_RST_STATUS, &rst); /* barrier: wait for ADI write to land */
 		}
 		dbg_delay_ms(2);
 	}
@@ -1190,6 +1190,15 @@ void xnu_returned(uint64_t log_pa, uint64_t len, uint64_t reason, uint64_t code,
 	}
 	out("\n=== end XNU log ===\n");
 	dbg_delay_ms(2000);
+	/* Normalize PMIC reset status before handing off to Android via chain_android() */
+	if (adi_online) {
+		uint16_t rst = 0;
+		if (adi_read16(SC2730_RST_STATUS, &rst)) {
+			adi_write16(SC2730_RST_STATUS, (uint16_t)((rst & ~0xffu) | HWRST_STATUS_NORMAL));
+			adi_read16(SC2730_RST_STATUS, &rst); /* barrier: wait for ADI write to land */
+			dbg_delay_ms(2);
+		}
+	}
 	/* Return directly via chain_android() so Unisoc never drops into USB charger mode */
 	sprd_wcn_quiesce();
 	gic_quiesce_for_android();
@@ -1200,6 +1209,119 @@ void xnu_returned(uint64_t log_pa, uint64_t len, uint64_t reason, uint64_t code,
 
 static uint64_t watcher_l1[512] __attribute__((aligned(4096)));
 static volatile uint64_t watcher_started __attribute__((aligned(64)));
+
+#define HDSU_MAGIC       0x55534448u /* "HDSU" */
+#define HDSU_MAX_EXTENTS 1022u
+
+struct hdsu_extent {
+	uint64_t blk4k;
+	uint32_t emmc_lba;
+	uint32_t count4k;
+};
+
+struct hdsu_table {
+	uint32_t magic;
+	uint32_t version;
+	uint32_t num_extents;
+	uint32_t total_blks4k;
+	uint32_t userdata_lba_min;
+	uint32_t userdata_lba_max;
+	uint32_t crc32;
+	uint32_t reserved;
+	struct hdsu_extent ext[HDSU_MAX_EXTENTS];
+};
+_Static_assert(sizeof(struct hdsu_table) == 16384, "hdsu_table must be 16384 bytes");
+
+static struct hdsu_table hdsu_tbl __attribute__((aligned(4096)));
+static uint8_t hdsu_hdr_blk[4096] __attribute__((aligned(4096)));
+static int hdsu_active = 0;
+static uint64_t darwin_data_blks4k = DARWIN_DATA_BLKS4K;
+static uint64_t darwin_all_blks4k = DARWIN_ALL_BLKS4K;
+
+static uint32_t hdsu_crc32(const uint8_t *p, uint32_t len)
+{
+	uint32_t crc = 0xffffffffu;
+	for (uint32_t i = 0; i < len; i++) {
+		crc ^= p[i];
+		for (int b = 0; b < 8; b++)
+			crc = (crc >> 1) ^ (0xedb88320u & (0u - (crc & 1u)));
+	}
+	return ~crc;
+}
+
+static void hdsu_probe(void)
+{
+	hdsu_active = 0;
+	darwin_data_blks4k = DARWIN_DATA_BLKS4K;
+	darwin_all_blks4k = DARWIN_ALL_BLKS4K;
+
+	if (!sdhci_read_blocks(HDSU_TABLE_LBA, HDSU_TABLE_SECTORS, &hdsu_tbl))
+		return;
+	if (hdsu_tbl.magic != HDSU_MAGIC || hdsu_tbl.version != 1u)
+		return;
+	if (hdsu_tbl.num_extents == 0 || hdsu_tbl.num_extents > HDSU_MAX_EXTENTS)
+		return;
+	if (hdsu_tbl.userdata_lba_min != USERDATA_LBA_MIN ||
+	    hdsu_tbl.userdata_lba_max != USERDATA_LBA_MAX)
+		return;
+
+	uint32_t want_crc = hdsu_tbl.crc32;
+	hdsu_tbl.crc32 = 0;
+	uint32_t got_crc = hdsu_crc32((const uint8_t *)&hdsu_tbl, sizeof(hdsu_tbl));
+	hdsu_tbl.crc32 = want_crc;
+	if (got_crc != want_crc)
+		return;
+
+	uint64_t cur = 0;
+	for (uint32_t i = 0; i < hdsu_tbl.num_extents; i++) {
+		uint64_t b = hdsu_tbl.ext[i].blk4k;
+		uint32_t lba = hdsu_tbl.ext[i].emmc_lba;
+		uint32_t cnt = hdsu_tbl.ext[i].count4k;
+		if (b != cur || cnt == 0)
+			return;
+		if (lba < USERDATA_LBA_MIN ||
+		    (uint64_t)lba + (uint64_t)cnt * 8ULL > USERDATA_LBA_MAX)
+			return;
+		cur += cnt;
+	}
+	if (cur != hdsu_tbl.total_blks4k || cur < DARWIN_DATA_BLKS4K)
+		return;
+
+	/* Verify HFSX signature ("HX") at offset 1024 of DSU block 0 (detects gsi_tool wipe) */
+	if (!sdhci_read_blocks(hdsu_tbl.ext[0].emmc_lba, 8, hdsu_hdr_blk))
+		return;
+	if (hdsu_hdr_blk[1024] != 'H' || hdsu_hdr_blk[1025] != 'X')
+		return;
+
+	hdsu_active = 1;
+	darwin_data_blks4k = hdsu_tbl.total_blks4k;
+	darwin_all_blks4k = DARWIN_SYS_BLKS4K + darwin_data_blks4k;
+	out("HDSU: active extents=");
+	out_dec(hdsu_tbl.num_extents);
+	out(" data_mib=");
+	out_dec(darwin_data_blks4k / 256ULL);
+	out("\n");
+}
+
+static int hdsu_lookup(uint64_t data_blk4k, uint32_t *out_lba, uint64_t *out_avail4k,
+    uint32_t *out_ext_lba, uint32_t *out_ext_secs)
+{
+	for (uint32_t i = 0; i < hdsu_tbl.num_extents; i++) {
+		uint64_t start = hdsu_tbl.ext[i].blk4k;
+		uint64_t cnt = hdsu_tbl.ext[i].count4k;
+		if (data_blk4k >= start && data_blk4k < start + cnt) {
+			uint64_t off = data_blk4k - start;
+			*out_lba = hdsu_tbl.ext[i].emmc_lba + (uint32_t)(off * 8ULL);
+			*out_avail4k = cnt - off;
+			if (out_ext_lba)
+				*out_ext_lba = hdsu_tbl.ext[i].emmc_lba;
+			if (out_ext_secs)
+				*out_ext_secs = (uint32_t)(cnt * 8ULL);
+			return 1;
+		}
+	}
+	return 0;
+}
 
 static int darwin_read_4k(uint64_t blk4k, uint64_t count4k, uint64_t dst_pa)
 {
@@ -1213,10 +1335,15 @@ static int darwin_read_4k(uint64_t blk4k, uint64_t count4k, uint64_t dst_pa)
 			uint64_t off = blk4k - DARWIN_EXT0_BLKS4K;
 			emmc_lba = DARWIN_EXT1_LBA + (uint32_t)(off * 8ULL);
 			avail = DARWIN_EXT1_BLKS4K - off;
-		} else if (blk4k < DARWIN_ALL_BLKS4K) {
+		} else if (blk4k < darwin_all_blks4k) {
 			uint64_t off = blk4k - DARWIN_SYS_BLKS4K;
-			emmc_lba = DARWIN_DATA_LBA + (uint32_t)(off * 8ULL);
-			avail = DARWIN_DATA_BLKS4K - off;
+			if (hdsu_active) {
+				if (!hdsu_lookup(off, &emmc_lba, &avail, NULL, NULL))
+					return 0;
+			} else {
+				emmc_lba = DARWIN_DATA_LBA + (uint32_t)(off * 8ULL);
+				avail = DARWIN_DATA_BLKS4K - off;
+			}
 		} else {
 			return 0;
 		}
@@ -1233,29 +1360,47 @@ static int darwin_read_4k(uint64_t blk4k, uint64_t count4k, uint64_t dst_pa)
 static int darwin_write_data_4k(uint64_t blk4k, uint64_t count4k, uint64_t src_pa, int verify)
 {
 	if (count4k == 0 || blk4k < DARWIN_SYS_BLKS4K ||
-	    blk4k >= DARWIN_ALL_BLKS4K || count4k > (DARWIN_ALL_BLKS4K - blk4k))
+	    blk4k >= darwin_all_blks4k || count4k > (darwin_all_blks4k - blk4k))
 		return 0;
-	uint64_t off = blk4k - DARWIN_SYS_BLKS4K;
-	uint32_t emmc_lba = DARWIN_DATA_LBA + (uint32_t)(off * 8ULL);
-	uint32_t sectors = (uint32_t)(count4k * 8ULL);
-	if (!sdhci_write_data(emmc_lba, sectors, (const void *)src_pa))
-		return 0;
-	if (!verify)
-		return 1;
-	if (!sdhci_read_blocks(emmc_lba, sectors, (void *)UFS_VERIFY_PA))
-		return 0;
-	const uint64_t *a = (const uint64_t *)src_pa;
-	const uint64_t *b = (const uint64_t *)UFS_VERIFY_PA;
-	uint64_t words = count4k * 512ULL;
-	for (uint64_t i = 0; i < words; i++) {
-		if (a[i] != b[i])
+	while (count4k > 0) {
+		uint64_t off = blk4k - DARWIN_SYS_BLKS4K;
+		uint32_t emmc_lba, ext_lba = 0, ext_secs = 0;
+		uint64_t avail;
+		if (hdsu_active) {
+			if (!hdsu_lookup(off, &emmc_lba, &avail, &ext_lba, &ext_secs))
+				return 0;
+		} else {
+			emmc_lba = DARWIN_DATA_LBA + (uint32_t)(off * 8ULL);
+			avail = DARWIN_DATA_BLKS4K - off;
+		}
+		uint64_t take = count4k < avail ? count4k : avail;
+		uint32_t sectors = (uint32_t)(take * 8ULL);
+		int wok = hdsu_active
+		    ? sdhci_write_dsu_extent(emmc_lba, sectors, (const void *)src_pa, ext_lba, ext_secs)
+		    : sdhci_write_data(emmc_lba, sectors, (const void *)src_pa);
+		if (!wok)
 			return 0;
+		if (verify) {
+			if (!sdhci_read_blocks(emmc_lba, sectors, (void *)UFS_VERIFY_PA))
+				return 0;
+			const uint64_t *a = (const uint64_t *)src_pa;
+			const uint64_t *b = (const uint64_t *)UFS_VERIFY_PA;
+			uint64_t words = take * 512ULL;
+			for (uint64_t i = 0; i < words; i++) {
+				if (a[i] != b[i])
+					return 0;
+			}
+		}
+		blk4k += take;
+		count4k -= take;
+		src_pa += take * 4096ULL;
 	}
 	return 1;
 }
 
 static void ufs_server_init(void)
 {
+	hdsu_probe();
 	struct loader_block *lb = (struct loader_block *)UFS_SHARED_PA;
 	memset(lb, 0, sizeof(*lb));
 	lb->magic = BLOCK_MAGIC;
@@ -1269,7 +1414,7 @@ static void ufs_server_init(void)
 	lb->write_first = DARWIN_SYS_BLKS4K;
 	memcpy(lb->part[0].name, "darwin", 7);
 	lb->part[0].block_size = 4096;
-	lb->part[0].blocks = DARWIN_ALL_BLKS4K;
+	lb->part[0].blocks = darwin_all_blks4k;
 	lb->part[0].start_lba = 0;
 	lb->part[0].unit = 0;
 	lb->part[0].lun = 0xff;
@@ -1299,15 +1444,15 @@ static inline void ufs_server_poll(void)
 		status = sdhci_wait_inhibit(SDHCI_STATE_DAT_INHIBIT) ? 0 : -1;
 	} else if (op == BLOCK_OP_READ && part == 0 &&
 	    count > 0 && count <= (UFS_BUFFER_SIZE / 4096u) &&
-	    lba <= DARWIN_ALL_BLKS4K && count <= (DARWIN_ALL_BLKS4K - lba)) {
+	    lba <= darwin_all_blks4k && count <= (darwin_all_blks4k - lba)) {
 		if (darwin_read_4k(lba, count, UFS_BUFFER_PA)) {
 			status = 0;
 			lb->answer.bytes += count * 4096ULL;
 		}
 	} else if ((op == BLOCK_OP_WRITE || op == BLOCK_OP_WRITE_FAST) && part == 0 &&
 	    count > 0 && count <= (UFS_BUFFER_SIZE / 4096u) &&
-	    lba >= DARWIN_SYS_BLKS4K && lba <= DARWIN_ALL_BLKS4K &&
-	    count <= (DARWIN_ALL_BLKS4K - lba)) {
+	    lba >= DARWIN_SYS_BLKS4K && lba <= darwin_all_blks4k &&
+	    count <= (darwin_all_blks4k - lba)) {
 		int verify = (op == BLOCK_OP_WRITE) ? 1 : 0;
 		if (darwin_write_data_4k(lba, count, UFS_BUFFER_PA, verify)) {
 			status = 0;
@@ -1777,6 +1922,7 @@ static void __attribute__((noreturn)) run_xnu(void)
 	if (ios_flash_ready) {
 		append_str(runtime_cmdline, &pos, sizeof(runtime_cmdline),
 		    "debug=0x8 serial=3 rd=md0 ufs_shared_pa=0x170200000 root_apfs=ufs_darwin "
+		    "ufs_write=1 var_hfs=ufs_darwin_data "
 		    "battery=1 battery_shared_pa=0x170220000 haptic=10 sprd_audio=1 "
 		    "fbwidth=1125 fbheight=2562 "
 		    "mali=6 mali_clk=4 glblit=0 glwait=1 ca_vbl=1 "
@@ -1832,6 +1978,131 @@ static void __attribute__((noreturn)) run_xnu(void)
 	__builtin_unreachable();
 }
 
+/* ---- Normal-boot hardware button dual-boot menu ---- */
+
+static int dualboot_adi_probe(void)
+{
+	if (adi_online)
+		return 1;
+
+	uint32_t f0 = 0, f1 = 0;
+	int ok0 = adi_read_raw(SC2730_FGU_VBAT_VAL, &f0);
+	uint16_t v0 = (uint16_t)(f0 & 0x1fffu);
+	if (ok0 && v0 >= 1500 && v0 <= 4000) {
+		adi_addr_or = 0;
+		adi_online = 1;
+		return 1;
+	}
+	int ok1 = adi_read_raw(SC2730_FGU_VBAT_VAL | 0x8000u, &f1);
+	uint16_t v1 = (uint16_t)(f1 & 0x1fffu);
+	if (ok1 && v1 >= 1500 && v1 <= 4000) {
+		adi_addr_or = 0x8000u;
+		adi_online = 1;
+		return 1;
+	}
+	return 0;
+}
+
+static void dualboot_fb_puts(const char *s)
+{
+	while (*s)
+		fbcon_putc(*s++);
+}
+
+static void dualboot_draw_menu(int sel, int adi_ok)
+{
+	static const char *const items[3] = {
+		"Android 15",
+		"HakiOS (iOS 16.5)",
+		"Reboot",
+	};
+	fb_rect(0, 0, PANEL_W, PANEL_H, 0xff001020u);
+	fbc.x = 0;
+	fbc.y = fbc.top;
+	fbc.fg = 0xff40ff80u;
+	dualboot_fb_puts("== Redmi A5 Dual-Boot ==\n\n");
+	for (int i = 0; i < 3; i++) {
+		if (i == sel) {
+			fbc.fg = 0xffffe040u;
+			dualboot_fb_puts(" > ");
+		} else {
+			fbc.fg = 0xffb0c0d0u;
+			dualboot_fb_puts("   ");
+		}
+		dualboot_fb_puts(items[i]);
+		dualboot_fb_puts("\n");
+	}
+	fbc.fg = 0xffffffffu;
+	dualboot_fb_puts("\n[Vol Up] Next\n[Power]  Select\n");
+	if (!adi_ok) {
+		fbc.fg = 0xffff6060u;
+		dualboot_fb_puts("\n(ADI offline - booting Android)\n");
+	}
+}
+
+static int dualboot_menu(void)
+{
+	fbcon_init(FB_DEFAULT_BASE, PANEL_PITCH, 32, 2);
+	fbc.bg = 0xff001020u;
+	fbc.scale = 2;
+	fbc.fg = 0xffffffffu;
+
+	int adi_ok = dualboot_adi_probe();
+	uint16_t eic_idle = 0;
+	if (adi_ok) {
+		/* Pause PMIC WDT while waiting in the boot menu so it never resets mid-choice */
+		adi_write16(0x0060u, 0xe551u);
+		adi_write16(0x0048u, 0x0000u);
+		adi_write16(0x0060u, 0x0000u);
+		dbg_delay_ms(40);
+		adi_read16(SC2730_EIC_DATA, &eic_idle);
+	}
+
+	int sel = 0; /* 0=Android, 1=HakiOS, 2=Reboot */
+	dualboot_draw_menu(sel, adi_ok);
+
+	if (!adi_ok) {
+		dbg_delay_ms(1500);
+		fbc.base = 0;
+		return 0;
+	}
+
+	int prev_vu = 0, prev_pw = 0;
+	for (;;) {
+		uint16_t eic = 0;
+		if (adi_read16(SC2730_EIC_DATA, &eic)) {
+			uint16_t diff = (uint16_t)(eic ^ eic_idle);
+			int vu = (diff & SC2730_EIC_VOLUP_BIT) ? 1 : 0;
+			int pw = (diff & SC2730_EIC_PBINT_BIT) ? 1 : 0;
+			if (vu && !prev_vu) {
+				sel = (sel + 1) % 3;
+				dualboot_draw_menu(sel, adi_ok);
+			}
+			if (pw && !prev_pw) {
+				break;
+			}
+			prev_vu = vu;
+			prev_pw = pw;
+		}
+		dbg_delay_ms(15);
+	}
+
+	if (sel == 2) {
+		out(">> Rebooting...\n");
+		reset_board();
+	}
+	if (sel == 1) {
+		runtime_cpus = 7;
+		runtime_secs = 0;
+		runtime_secs_set = 1;
+		out(">> Booting HakiOS...\n");
+		return 1;
+	}
+	out(">> Booting Android...\n");
+	fbc.base = 0;
+	return 0;
+}
+
 void sprdloader_main(uint64_t dtb)
 {
 	uboot_dtb = dtb;
@@ -1846,8 +2117,9 @@ void sprdloader_main(uint64_t dtb)
 			chain_android();
 		}
 	} else if (!xnu_requested()) {
-		/* Normal Android boot: zero delay, straight to Linux kernel */
-		chain_android();
+		/* Normal boot: 3s hardware button menu (Vol Up=HakiOS, Vol Down/timeout=Android) */
+		if (!dualboot_menu())
+			chain_android();
 	}
 
 	/* Armed! Clear ramoops console & draw banner on live 720x1640 framebuffer */

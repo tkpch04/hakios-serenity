@@ -51,6 +51,8 @@
 #define SC2730_VIBR_PD_MASK     (SC2730_VIBR_SLP_PD | SC2730_VIBR_LDO_PD)
 
 #define SC2730_CHGR_STATUS      0x1ba0u /* SC2730 ANA_REG_GLB_CHGR_STATUS (bit 5 = CHGR_INT/VBUS) */
+#define SC2730_RST_STATUS       0x1bacu /* SC2730_RST_STATUS: low byte is HWRST status */
+#define HWRST_STATUS_NORMAL     0x40u   /* normal reboot so U-Boot does not enter charger mode */
 
 /* Shared SC2730 haptic mailbox at BATTERY_SHARED_PA + 0x100 (single-owner ADI on watcher core) */
 #define HAPTIC_SHARED_PA        (BATTERY_SHARED_PA + 0x100ULL)

@@ -80,6 +80,11 @@
 #define DARWIN_DATA_BLKS4K  30720u                           /* 120 MiB = 245760 sectors */
 #define DARWIN_SYS_BLKS4K   DARWIN_TOTAL_BLKS4K              /* 589275 (read-only system/cryptex) */
 #define DARWIN_ALL_BLKS4K   (DARWIN_SYS_BLKS4K + DARWIN_DATA_BLKS4K) /* 619995 */
+/* Optional DSU 64 GB persistent /private/var extent table (16 KiB right before flashboot) */
+#define HDSU_TABLE_LBA      11864032u
+#define HDSU_TABLE_SECTORS  32u
+#define USERDATA_LBA_MIN    18032640u                        /* mmcblk0p81 (userdata) start */
+#define USERDATA_LBA_MAX    244281344u                       /* mmcblk0p81 (userdata) end */
 
 /* ---- ramoops / pstore (from /reserved-memory/ramoops@fff80000) ---- */
 /*

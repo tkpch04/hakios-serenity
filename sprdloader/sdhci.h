@@ -258,4 +258,15 @@ static int sdhci_write_data(uint32_t lba, uint32_t count, const void *src)
 	return sdhci_write_blocks_inner(lba, count, src);
 }
 
+/* Strictly bounds-checked write ONLY inside a verified DSU extent within userdata (mmcblk0p81) */
+static int sdhci_write_dsu_extent(uint32_t lba, uint32_t count, const void *src,
+    uint32_t ext_lba, uint32_t ext_sectors)
+{
+	if (lba < USERDATA_LBA_MIN || (uint64_t)lba + count > USERDATA_LBA_MAX)
+		return 0;
+	if (lba < ext_lba || (uint64_t)lba + count > (uint64_t)ext_lba + ext_sectors)
+		return 0;
+	return sdhci_write_blocks_inner(lba, count, src);
+}
+
 #endif /* SDHCI_H */

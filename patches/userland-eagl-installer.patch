@@ -1,0 +1,27 @@
+--- a/userland/src/eagl.c
++++ b/userland/src/eagl.c
+@@ -249,7 +249,7 @@ struct eagl {
+ 	id object;                      /* the EAGLContext */
+ 	struct hakios_gl *gl;
+ 	unsigned long api;
+-	struct image images[256];
++	struct image images[4096];
+ 	unsigned image_count;
+ 	GLuint framebuffer;             /* the one bound */
+ 	GLuint colour;                  /* ... and the texture that is its colour attachment (0: none, or no texture) */
+--- a/userland/src/inject_sb.c
++++ b/userland/src/inject_sb.c
+@@ -2074,6 +2074,13 @@ load_tweaks(void)
+ {
+ 	struct stat st;
+ 
++	if (stat("/redwood/lib/libhakios.installer.dylib", &st) == 0) {
++		if (dlopen("/redwood/lib/libhakios.installer.dylib", RTLD_NOW | RTLD_GLOBAL) == NULL) {
++			say("hakios: installer dylib: %s\n", dlerror());
++		} else {
++			say("hakios: installer: /redwood/lib/libhakios.installer.dylib opened\n");
++		}
++	}
+ 	if (stat("/var/jb/usr/lib/TweakInject", &st) != 0) {
+ 		return;                 /* no package manager's prefix here, so no tweaks */
+ 	}

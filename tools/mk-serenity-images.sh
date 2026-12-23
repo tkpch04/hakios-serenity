@@ -6,7 +6,7 @@
 # Compatible with prebuilt/hakios-kernel + prebuilt/userland/init (flash_root mode):
 #   - md0 = root_serenity.apfs (/sbin/launchd -> init, /flash, /redwood -> .)
 #   - ufs_darwin = system_serenity.apfs (real Apple /sbin/launchd, /System/Cryptexes/OS+App,
-#     empty bind_dir targets, preserved /private/var/staged_system_apps, no /redwood)
+#     empty bind_dir targets, staged system apps moved into /Applications, no /redwood)
 set -e
 
 SERENITY=/home/timothykenneth/hakios-work/serenity
@@ -102,8 +102,31 @@ printf 'f\t444\t0\t0\t/private/var/mobile/Library/DuetActivityScheduler\t/etc/mo
 printf 'f\t444\t0\t0\t/private/var/wireless/awdd\t/etc/motd\n' >> "$RWORK/etc/var.skel"
 sed -i 's|zoneinfo/UTC|zoneinfo/Asia/Jakarta|g' "$RWORK/etc/var.skel"
 
+# Build and bundle native iOS 16.5 IPA sideloader (installerd + SpringBoard wiggle-mode "+" picker)
+if [ -d "$SERENITY/userland/installer" ]; then
+	echo "=== [2a/3] Building native IPA installer (installerd + libhakios.installer.dylib) ==="
+	XCLANG="$COMMON/xnu-deps/host/bin/xnu-clang"
+	ISDK="${THEOS}/sdks/iPhoneOS16.5.sdk"
+	INST_SRC="$SERENITY/userland/installer"
+	mkdir -p "$RWORK/bin" "$RWORK/lib" "$RWORK/LaunchDaemons"
+	"$XCLANG" -arch arm64 -isysroot "$ISDK" -O2 -fobjc-arc -Wall -Wextra \
+		-framework Foundation -framework CoreServices -lz \
+		-o "$RWORK/bin/installerd" "$INST_SRC/installerd.m"
+	python3 "$SERENITY/tools/adhoc_sign.py" "$RWORK/bin/installerd" \
+		"$INST_SRC/installerd.entitlements" "com.hakios.installerd"
+	chmod 755 "$RWORK/bin/installerd"
+	"$XCLANG" -arch arm64 -isysroot "$ISDK" -O2 -fobjc-arc -Wall -Wextra \
+		-dynamiclib -install_name /redwood/lib/libhakios.installer.dylib \
+		-framework Foundation -framework UIKit -framework QuartzCore -lz \
+		-o "$RWORK/lib/libhakios.installer.dylib" "$INST_SRC/sb_installer.m"
+	python3 "$SERENITY/tools/adhoc_sign.py" "$RWORK/lib/libhakios.installer.dylib" \
+		"" "com.hakios.installer"
+	chmod 755 "$RWORK/lib/libhakios.installer.dylib"
+	cp "$INST_SRC/com.hakios.installerd.plist" "$RWORK/LaunchDaemons/com.hakios.installerd.plist"
+fi
+
 # NOTE: Do NOT force EnhancedBackgroundContrastEnabled/ReduceMotionEnabled now that
-# ARM Mali-G57 MC1 GPU acceleration is active — keep native iOS translucent blur smooth!
+# ARM Mali-G57 MC1 GPU acceleration is active - keep native iOS translucent blur smooth!
 
 python3 "$COMMON/tools/apfs/mkapfs.py" -z --plain fw -o "$OUT/root_serenity.apfs" "redwood=$RWORK"
 rm -rf "$RWORK"
@@ -129,6 +152,12 @@ echo "=== [3/3] Building $OUT/system_serenity.apfs ==="
 SWORK=/home/timothykenneth/hakios-work/tmp/serenity-sysroot
 rm -rf "$SWORK"
 cp -al "$DARWIN/rootfs" "$SWORK"
+
+# Move the applications Darwin stages for first boot into /Applications as real system apps
+if [ -d "$SWORK/private/var/staged_system_apps" ]; then
+	mv "$SWORK/private/var/staged_system_apps"/*.app "$SWORK/Applications/"
+	rm -rf "$SWORK/private/var/staged_system_apps"
+fi
 
 # Keep empty real directories for init's bind_dir() calls
 rm -rf "$SWORK/System/Library/LaunchDaemons" \
