@@ -8,9 +8,11 @@
  *                                          and register via LaunchServices + MobileContainerManager.
  */
 #import <Foundation/Foundation.h>
+#include <CommonCrypto/CommonDigest.h>
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <fts.h>
 #include <objc/message.h>
 #include <signal.h>
 #include <spawn.h>
@@ -318,11 +320,35 @@ static uint32_t be32(const uint8_t *p)
 	return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3];
 }
 
-static NSDictionary *entitlements_of(NSString *path)
+static void put_be32(uint8_t *p, uint32_t v)
 {
-	NSData *d = [NSData dataWithContentsOfFile:path options:NSDataReadingMappedIfSafe error:nil];
-	const uint8_t *b = d.bytes;
-	size_t n = d.length;
+	p[0] = (uint8_t)(v >> 24);
+	p[1] = (uint8_t)(v >> 16);
+	p[2] = (uint8_t)(v >> 8);
+	p[3] = (uint8_t)v;
+}
+
+static void put_le32(uint8_t *p, uint32_t v)
+{
+	p[0] = (uint8_t)v;
+	p[1] = (uint8_t)(v >> 8);
+	p[2] = (uint8_t)(v >> 16);
+	p[3] = (uint8_t)(v >> 24);
+}
+
+static uint64_t le64(const uint8_t *p)
+{
+	return (uint64_t)zr_le32(p) | ((uint64_t)zr_le32(p + 4) << 32);
+}
+
+static void put_le64(uint8_t *p, uint64_t v)
+{
+	put_le32(p, (uint32_t)v);
+	put_le32(p + 4, (uint32_t)(v >> 32));
+}
+
+static NSData *raw_entitlements_from_bytes(const uint8_t *b, size_t n)
+{
 	if (n < 32) return nil;
 	uint64_t off = 0;
 	if (be32(b) == 0xcafebabe) {
@@ -351,15 +377,319 @@ static NSDictionary *entitlements_of(NSString *path)
 				const uint8_t *e = b + sig + at;
 				uint32_t len = be32(e + 4);
 				if (be32(e) != 0xfade7171 || len < 8 || sig + at + len > n) return nil;
-				NSData *blob = [NSData dataWithBytes:e + 8 length:len - 8];
-				id plist = [NSPropertyListSerialization propertyListWithData:blob options:0 format:NULL error:nil];
-				return [plist isKindOfClass:[NSDictionary class]] ? plist : nil;
+				return [NSData dataWithBytes:e + 8 length:len - 8];
 			}
 			return nil;
 		}
 		lc += cmdsize;
 	}
 	return nil;
+}
+
+static NSDictionary *entitlements_of(NSString *path)
+{
+	NSData *d = [NSData dataWithContentsOfFile:path options:NSDataReadingMappedIfSafe error:nil];
+	if (d == nil) return nil;
+	NSData *blob = raw_entitlements_from_bytes(d.bytes, d.length);
+	if (blob == nil) return nil;
+	id plist = [NSPropertyListSerialization propertyListWithData:blob options:0 format:NULL error:nil];
+	return [plist isKindOfClass:[NSDictionary class]] ? plist : nil;
+}
+
+/*
+ * Native in-process ARM64 ad-hoc Mach-O re-signer (replaces external ldid).
+ * Preserves CSSLOT_ENTITLEMENTS if present (or embeds fallbackEntXml for stripped executables),
+ * computes fresh SHA-256 4KB page hashes, and writes a valid CSMAGIC_EMBEDDED_SIGNATURE with
+ * CS_ADHOC so dyld accepts embedded frameworks and XNU miniamfi + securityd honor entitlements.
+ */
+static int adhoc_sign_macho(NSString *path, NSData *fallbackEntXml, NSString *identifier)
+{
+	NSData *orig = [NSData dataWithContentsOfFile:path options:0 error:nil];
+	if (orig == nil || orig.length < 32) return 0;
+
+	NSMutableData *data = nil;
+	const uint8_t *ob = orig.bytes;
+	size_t on = orig.length;
+	if (be32(ob) == 0xcafebabe) {
+		/* Fat Mach-O: thin to the arm64 slice so signing is clean on arm64-only iOS */
+		uint32_t nfat = be32(ob + 4);
+		for (uint32_t i = 0; i < nfat && 8 + (uint64_t)i * 20 + 20 <= on; i++) {
+			const uint8_t *a = ob + 8 + i * 20;
+			if (be32(a) == 0x0100000c) {
+				uint64_t off = be32(a + 8), sz = be32(a + 12);
+				if (off + sz <= on && sz >= 32) {
+					data = [NSMutableData dataWithBytes:ob + off length:(NSUInteger)sz];
+				}
+				break;
+			}
+		}
+		if (data == nil) return 0;
+	} else if (zr_le32(ob) == 0xfeedfacf) {
+		data = [orig mutableCopy];
+	} else {
+		return 0;
+	}
+
+	uint8_t *b = data.mutableBytes;
+	size_t n = data.length;
+	if (n < 32 || zr_le32(b) != 0xfeedfacf) return 0;
+
+	/* Preserve existing embedded entitlements before stripping old LC_CODE_SIGNATURE */
+	NSData *entXml = raw_entitlements_from_bytes(b, n);
+	if (entXml.length == 0 && fallbackEntXml.length > 0) {
+		entXml = fallbackEntXml;
+	}
+
+	uint32_t ncmds = zr_le32(b + 16);
+	uint32_t sizeofcmds = zr_le32(b + 20);
+	uint64_t off = 32;
+	uint64_t linkedit_off = UINT64_MAX;
+	uint64_t first_sect_off = n;
+	uint64_t cs_lc_off = UINT64_MAX;
+	uint32_t cs_dataoff = 0;
+
+	for (uint32_t i = 0; i < ncmds && off + 8 <= n; i++) {
+		uint32_t cmd = zr_le32(b + off);
+		uint32_t cmdsize = zr_le32(b + off + 4);
+		if (cmdsize < 8 || off + cmdsize > n) return -1;
+		if (cmd == 0x19 && cmdsize >= 72) { /* LC_SEGMENT_64 */
+			if (strncmp((const char *)(b + off + 8), "__LINKEDIT", 16) == 0) {
+				linkedit_off = off;
+			}
+			uint32_t nsects = zr_le32(b + off + 64);
+			uint64_t soff = off + 72;
+			for (uint32_t s = 0; s < nsects && soff + 80 <= off + cmdsize; s++) {
+				uint32_t file_off = zr_le32(b + soff + 48);
+				if (file_off != 0 && file_off < first_sect_off) {
+					first_sect_off = file_off;
+				}
+				soff += 80;
+			}
+		} else if (cmd == 0x1d && cmdsize >= 16) { /* LC_CODE_SIGNATURE */
+			cs_lc_off = off;
+			cs_dataoff = zr_le32(b + off + 8);
+		}
+		off += cmdsize;
+	}
+	if (linkedit_off == UINT64_MAX) return 0;
+
+	uint32_t code_limit = 0;
+	if (cs_lc_off != UINT64_MAX && cs_dataoff <= n) {
+		code_limit = cs_dataoff;
+		[data setLength:code_limit];
+	} else {
+		uint64_t header_end = 32ULL + (uint64_t)sizeofcmds;
+		if (header_end + 16 > first_sect_off) {
+			fprintf(stderr, "installerd: sign: no header padding in %s\n", path.lastPathComponent.UTF8String);
+			return 0;
+		}
+		cs_lc_off = header_end;
+		ncmds += 1;
+		sizeofcmds += 16;
+		put_le32(b + 16, ncmds);
+		put_le32(b + 20, sizeofcmds);
+		code_limit = (uint32_t)((n + 15) & ~(size_t)15);
+		[data setLength:code_limit];
+	}
+	b = data.mutableBytes;
+
+	const char *idStr = (identifier.length > 0 ? identifier : path.lastPathComponent).UTF8String;
+	uint32_t ident_len = (uint32_t)strlen(idStr) + 1;
+
+	uint8_t ent_hash[CC_SHA256_DIGEST_LENGTH];
+	uint32_t ent_blob_len = 0;
+	uint32_t n_special = 0;
+	uint32_t n_blobs = 1;
+	NSMutableData *entBlob = nil;
+	if (entXml.length > 0) {
+		ent_blob_len = 8 + (uint32_t)entXml.length;
+		entBlob = [NSMutableData dataWithLength:ent_blob_len];
+		uint8_t *eb = entBlob.mutableBytes;
+		put_be32(eb, 0xfade7171); /* CSMAGIC_EMBEDDED_ENTITLEMENTS */
+		put_be32(eb + 4, ent_blob_len);
+		memcpy(eb + 8, entXml.bytes, entXml.length);
+		CC_SHA256(eb, ent_blob_len, ent_hash);
+		n_special = 5;
+		n_blobs = 2;
+	}
+
+	const uint32_t page_size = 4096;
+	const uint32_t n_code_slots = (code_limit + page_size - 1) / page_size;
+	const uint32_t hash_size = CC_SHA256_DIGEST_LENGTH;
+	const uint32_t cd_hdr_size = 44;
+	const uint32_t ident_offset = cd_hdr_size;
+	const uint32_t hash_offset = ident_offset + ident_len + n_special * hash_size;
+	const uint32_t cd_size = hash_offset + n_code_slots * hash_size;
+	const uint32_t sb_hdr_size = 12 + n_blobs * 8;
+	const uint32_t cd_blob_off = sb_hdr_size;
+	const uint32_t ent_blob_off = cd_blob_off + cd_size;
+	const uint32_t sb_size = ent_blob_off + ent_blob_len;
+
+	/* Update __LINKEDIT and LC_CODE_SIGNATURE BEFORE hashing code pages */
+	uint64_t le_fileoff = le64(b + linkedit_off + 40);
+	uint64_t new_filesize = ((uint64_t)code_limit + (uint64_t)sb_size) - le_fileoff;
+	uint64_t new_vmsize = (new_filesize + 0x3fffULL) & ~0x3fffULL;
+	put_le64(b + linkedit_off + 32, new_vmsize);
+	put_le64(b + linkedit_off + 48, new_filesize);
+	put_le32(b + cs_lc_off + 0, 0x1d); /* LC_CODE_SIGNATURE */
+	put_le32(b + cs_lc_off + 4, 16);
+	put_le32(b + cs_lc_off + 8, code_limit);
+	put_le32(b + cs_lc_off + 12, sb_size);
+
+	NSMutableData *sb = [NSMutableData dataWithLength:sb_size];
+	uint8_t *sbp = sb.mutableBytes;
+	put_be32(sbp + 0, 0xfade0cc0); /* CSMAGIC_EMBEDDED_SIGNATURE */
+	put_be32(sbp + 4, sb_size);
+	put_be32(sbp + 8, n_blobs);
+	put_be32(sbp + 12, 0); /* CSSLOT_CODEDIRECTORY */
+	put_be32(sbp + 16, cd_blob_off);
+	if (entBlob != nil) {
+		put_be32(sbp + 20, 5); /* CSSLOT_ENTITLEMENTS */
+		put_be32(sbp + 24, ent_blob_off);
+	}
+
+	uint8_t *cd = sbp + cd_blob_off;
+	put_be32(cd + 0, 0xfade0c02);  /* CSMAGIC_CODEDIRECTORY */
+	put_be32(cd + 4, cd_size);
+	put_be32(cd + 8, 0x00020001);  /* version 2.0.1 */
+	put_be32(cd + 12, 0x00000002); /* CS_ADHOC */
+	put_be32(cd + 16, hash_offset);
+	put_be32(cd + 20, ident_offset);
+	put_be32(cd + 24, n_special);
+	put_be32(cd + 28, n_code_slots);
+	put_be32(cd + 32, code_limit);
+	cd[36] = (uint8_t)hash_size;
+	cd[37] = 2;  /* CS_HASHTYPE_SHA256 */
+	cd[38] = 0;  /* platform */
+	cd[39] = 12; /* PAGE_SHIFT = 12 (4096) */
+	put_be32(cd + 40, 0);
+	memcpy(cd + ident_offset, idStr, ident_len);
+	if (n_special == 5) {
+		/* Special slots are stored at negative indices: -5 (entitlements), -4..-1 (zeros) */
+		memcpy(cd + hash_offset - 5 * hash_size, ent_hash, hash_size);
+	}
+	uint8_t *slots = cd + hash_offset;
+	for (uint32_t p = 0; p < n_code_slots; p++) {
+		uint32_t s = p * page_size;
+		uint32_t rem = code_limit - s;
+		uint32_t chunk = rem < page_size ? rem : page_size;
+		CC_SHA256(b + s, chunk, slots + (size_t)p * hash_size);
+	}
+	if (entBlob != nil) {
+		memcpy(sbp + ent_blob_off, entBlob.bytes, ent_blob_len);
+	}
+
+	[data appendData:sb];
+	NSString *tmpOut = [path stringByAppendingString:@".hakios-sign"];
+	if (![data writeToFile:tmpOut atomically:NO]) {
+		unlink(tmpOut.fileSystemRepresentation);
+		return -1;
+	}
+	chmod(tmpOut.fileSystemRepresentation, 0755);
+	if (rename(tmpOut.fileSystemRepresentation, path.fileSystemRepresentation) != 0) {
+		unlink(tmpOut.fileSystemRepresentation);
+		return -1;
+	}
+	return 1;
+}
+
+static NSData *default_entitlements_xml(NSString *bid)
+{
+	if (bid.length == 0) return nil;
+	NSDictionary *d = @{
+		@"application-identifier": bid,
+		@"keychain-access-groups": @[ bid ],
+		@"get-task-allow": @YES,
+	};
+	return [NSPropertyListSerialization dataWithPropertyList:d format:NSPropertyListXMLFormat_v1_0 options:0 error:nil];
+}
+
+static int fakesign_bundle(NSString *app, NSString *bid)
+{
+	NSFileManager *fm = [NSFileManager defaultManager];
+	NSMutableArray<NSString *> *machos = [NSMutableArray array];
+	NSMutableDictionary<NSString *, NSString *> *exeBidMap = [NSMutableDictionary dictionary];
+
+	/* Map main app and .appex executables to their bundle IDs for fallback entitlements */
+	NSDictionary *mainInfo = [NSDictionary dictionaryWithContentsOfFile:[app stringByAppendingPathComponent:@"Info.plist"]];
+	NSString *mainExe = mainInfo[@"CFBundleExecutable"];
+	if ([mainExe isKindOfClass:[NSString class]] && mainExe.length > 0) {
+		exeBidMap[[app stringByAppendingPathComponent:mainExe]] = bid;
+	}
+	NSString *pdir = [app stringByAppendingPathComponent:@"PlugIns"];
+	for (NSString *n in [fm contentsOfDirectoryAtPath:pdir error:nil]) {
+		if (![n hasSuffix:@".appex"]) continue;
+		NSString *pp = [pdir stringByAppendingPathComponent:n];
+		NSDictionary *pi = [NSDictionary dictionaryWithContentsOfFile:[pp stringByAppendingPathComponent:@"Info.plist"]];
+		NSString *pbid = pi[@"CFBundleIdentifier"], *pexe = pi[@"CFBundleExecutable"];
+		if ([pbid isKindOfClass:[NSString class]] && [pexe isKindOfClass:[NSString class]] && pexe.length > 0) {
+			exeBidMap[[pp stringByAppendingPathComponent:pexe]] = pbid;
+		}
+	}
+
+	NSDirectoryEnumerator *en = [fm enumeratorAtPath:app];
+	for (NSString *rel in en) {
+		NSString *p = [app stringByAppendingPathComponent:rel];
+		if ([rel.lastPathComponent isEqualToString:@"embedded.mobileprovision"]) {
+			[fm removeItemAtPath:p error:nil];
+			continue;
+		}
+		NSDictionary *a = en.fileAttributes;
+		if ([a[NSFileType] isEqualToString:NSFileTypeRegular] &&
+		    [a[NSFileSize] unsignedLongLongValue] >= 4096 && is_macho(p)) {
+			[machos addObject:p];
+		}
+	}
+	[machos sortUsingComparator:^NSComparisonResult(NSString *x, NSString *y) {
+		NSUInteger a = x.pathComponents.count, b = y.pathComponents.count;
+		return a > b ? NSOrderedAscending : a < b ? NSOrderedDescending : NSOrderedSame;
+	}];
+	NSUInteger total = machos.count;
+	if (total == 0) return 0;
+
+	__block atomic_int done = 0;
+	__block atomic_int signedCount = 0;
+	dispatch_semaphore_t sem = dispatch_semaphore_create(4);
+	dispatch_group_t grp = dispatch_group_create();
+	dispatch_queue_t q = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
+	for (NSUInteger i = 0; i < total; i++) {
+		dispatch_semaphore_wait(sem, DISPATCH_TIME_FOREVER);
+		NSString *p = machos[i];
+		NSString *bId = exeBidMap[p];
+		dispatch_group_async(grp, q, ^{
+			@autoreleasepool {
+				NSData *fb = bId ? default_entitlements_xml(bId) : nil;
+				NSString *ident = bId ?: p.lastPathComponent;
+				int r = adhoc_sign_macho(p, fb, ident);
+				if (r > 0) atomic_fetch_add(&signedCount, 1);
+				int d = atomic_fetch_add(&done, 1) + 1;
+				if (d == (int)total || (d % 4) == 0) {
+					int pct = 45 + (int)((long long)d * 20 / (long long)total);
+					prog(pct, "Signing");
+				}
+			}
+			dispatch_semaphore_signal(sem);
+		});
+	}
+	dispatch_group_wait(grp, DISPATCH_TIME_FOREVER);
+	return atomic_load(&signedCount);
+}
+
+static void perms_readable(NSString *dir)
+{
+	char *paths[] = { (char *)dir.fileSystemRepresentation, NULL };
+	FTS *t = fts_open(paths, FTS_PHYSICAL | FTS_NOCHDIR, NULL);
+	if (t == NULL) return;
+	FTSENT *e;
+	while ((e = fts_read(t)) != NULL) {
+		if (e->fts_info != FTS_F && e->fts_info != FTS_D) continue;
+		mode_t mode = e->fts_statp->st_mode & 07777;
+		mode_t want = (e->fts_info == FTS_D)
+		    ? (mode | 0555)
+		    : (mode | 0444 | ((mode & 0111) ? 0111 : 0));
+		if (want != mode) chmod(e->fts_accpath, want);
+	}
+	fts_close(t);
 }
 
 @interface NSObject (HakiosInstallSPI)
@@ -561,10 +891,11 @@ static int install_ipa(NSString *ipa)
 		return 1;
 	}
 	NSString *app = [payload stringByAppendingPathComponent:appName];
-	/* Remove expired provisioning profile so iOS never rejects it on launch */
-	[fm removeItemAtPath:[app stringByAppendingPathComponent:@"embedded.mobileprovision"] error:nil];
+	prog(45, "Signing");
+	int signedMachos = fakesign_bundle(app, bid);
+	say("signed %d Mach-O(s) for %s", signedMachos, bid.UTF8String);
 
-	prog(65, "Installing");
+	prog(68, "Installing");
 	[fm createDirectoryAtPath:APPS_DIR withIntermediateDirectories:YES attributes:nil error:nil];
 	NSString *container = find_existing_container(bid);
 	BOOL update = (container != nil);
@@ -596,6 +927,7 @@ static int install_ipa(NSString *ipa)
 	};
 	[meta writeToFile:[container stringByAppendingPathComponent:@".com.apple.mobile_container_manager.metadata.plist"] atomically:YES];
 	chown_tree(container, 33, 33);
+	perms_readable(container);
 	chmod(container.fileSystemRepresentation, 0755);
 
 	prog(85, "Registering");
@@ -603,6 +935,7 @@ static int install_ipa(NSString *ipa)
 		printf("error App copied but LaunchServices registration failed\n");
 		return 1;
 	}
+	say("%s %s in %s (%d signed)", bid.UTF8String, update ? "updated" : "installed", container.UTF8String, signedMachos);
 	fprintf(stderr, "installerd: %s %s in %s\n", bid.UTF8String, update ? "updated" : "installed", container.UTF8String);
 	printf("done %s\n", bid.UTF8String);
 	fflush(stdout);
