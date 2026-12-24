@@ -328,6 +328,12 @@ static void put_be32(uint8_t *p, uint32_t v)
 	p[3] = (uint8_t)v;
 }
 
+static void put_be64(uint8_t *p, uint64_t v)
+{
+	put_be32(p, (uint32_t)(v >> 32));
+	put_be32(p + 4, (uint32_t)v);
+}
+
 static void put_le32(uint8_t *p, uint32_t v)
 {
 	p[0] = (uint8_t)v;
@@ -347,36 +353,63 @@ static void put_le64(uint8_t *p, uint64_t v)
 	put_le32(p + 4, (uint32_t)(v >> 32));
 }
 
-static NSData *raw_entitlements_from_bytes(const uint8_t *b, size_t n)
+/* Find best arm64 slice in a fat Mach-O, preferring plain arm64 (subtype 0) over arm64e */
+static BOOL find_arm64_slice(const uint8_t *b, size_t n, uint64_t *outOff, uint64_t *outSz)
 {
-	if (n < 32) return nil;
-	uint64_t off = 0;
-	if (be32(b) == 0xcafebabe) {
-		uint32_t nfat = be32(b + 4);
-		off = UINT64_MAX;
-		for (uint32_t i = 0; i < nfat && 8 + (uint64_t)i * 20 + 20 <= n; i++) {
-			const uint8_t *a = b + 8 + i * 20;
-			if (be32(a) == 0x0100000c) { off = be32(a + 8); break; }
-		}
-		if (off == UINT64_MAX || off + 32 > n) return nil;
+	if (n < 32) return NO;
+	if (be32(b) != 0xcafebabe) {
+		*outOff = 0;
+		*outSz = n;
+		return zr_le32(b) == 0xfeedfacf;
 	}
+	uint32_t nfat = be32(b + 4);
+	uint64_t fallbackOff = UINT64_MAX, fallbackSz = 0;
+	for (uint32_t i = 0; i < nfat && 8 + (uint64_t)i * 20 + 20 <= n; i++) {
+		const uint8_t *a = b + 8 + i * 20;
+		if (be32(a) != 0x0100000c) continue;
+		uint32_t subtype = be32(a + 4) & 0x00ffffffu;
+		uint64_t off = be32(a + 8), sz = be32(a + 12);
+		if (off + sz > n || sz < 32) continue;
+		if (subtype == 0) {
+			*outOff = off;
+			*outSz = sz;
+			return YES;
+		}
+		if (fallbackOff == UINT64_MAX) {
+			fallbackOff = off;
+			fallbackSz = sz;
+		}
+	}
+	if (fallbackOff != UINT64_MAX) {
+		*outOff = fallbackOff;
+		*outSz = fallbackSz;
+		return YES;
+	}
+	return NO;
+}
+
+static NSData *raw_cs_slot_from_bytes(const uint8_t *b, size_t n, uint32_t wantType, uint32_t wantMagic)
+{
+	uint64_t off = 0, sliceSz = 0;
+	if (!find_arm64_slice(b, n, &off, &sliceSz)) return nil;
 	const uint8_t *m = b + off;
 	if (zr_le32(m) != 0xfeedfacf) return nil;
 	uint32_t ncmds = zr_le32(m + 16);
 	uint64_t lc = off + 32;
-	for (uint32_t i = 0; i < ncmds && lc + 8 <= n; i++) {
+	uint64_t end = off + sliceSz;
+	for (uint32_t i = 0; i < ncmds && lc + 8 <= end; i++) {
 		uint32_t cmd = zr_le32(b + lc), cmdsize = zr_le32(b + lc + 4);
 		if (cmdsize < 8) return nil;
-		if (cmd == 0x1d && lc + 16 <= n) {
+		if (cmd == 0x1d && lc + 16 <= end) {
 			uint64_t sig = off + zr_le32(b + lc + 8), sigsize = zr_le32(b + lc + 12);
-			if (sig + 12 > n || sig + sigsize > n || be32(b + sig) != 0xfade0cc0) return nil;
+			if (sig + 12 > end || sig + sigsize > end || be32(b + sig) != 0xfade0cc0) return nil;
 			uint32_t blobs = be32(b + sig + 8);
-			for (uint32_t k = 0; k < blobs && sig + 12 + (uint64_t)k * 8 + 8 <= n; k++) {
+			for (uint32_t k = 0; k < blobs && sig + 12 + (uint64_t)k * 8 + 8 <= end; k++) {
 				uint32_t type = be32(b + sig + 12 + k * 8), at = be32(b + sig + 12 + k * 8 + 4);
-				if (type != 5 || sig + at + 8 > n) continue;
+				if (type != wantType || sig + at + 8 > end) continue;
 				const uint8_t *e = b + sig + at;
 				uint32_t len = be32(e + 4);
-				if (be32(e) != 0xfade7171 || len < 8 || sig + at + len > n) return nil;
+				if (be32(e) != wantMagic || len < 8 || sig + at + len > end) return nil;
 				return [NSData dataWithBytes:e + 8 length:len - 8];
 			}
 			return nil;
@@ -384,6 +417,11 @@ static NSData *raw_entitlements_from_bytes(const uint8_t *b, size_t n)
 		lc += cmdsize;
 	}
 	return nil;
+}
+
+static NSData *raw_entitlements_from_bytes(const uint8_t *b, size_t n)
+{
+	return raw_cs_slot_from_bytes(b, n, 5, 0xfade7171);
 }
 
 static NSDictionary *entitlements_of(NSString *path)
@@ -396,54 +434,150 @@ static NSDictionary *entitlements_of(NSString *path)
 	return [plist isKindOfClass:[NSDictionary class]] ? plist : nil;
 }
 
+/* Apple CoreEntitlements ASN.1 DER encoder (byte-identical to iOS 16.5 CSSLOT_DER_ENTITLEMENTS) */
+static void der_append_tlv(NSMutableData *out, uint8_t tag, const void *bytes, size_t len)
+{
+	[out appendBytes:&tag length:1];
+	if (len < 0x80) {
+		uint8_t l = (uint8_t)len;
+		[out appendBytes:&l length:1];
+	} else {
+		uint8_t buf[8];
+		size_t n = 0;
+		for (size_t v = len; v > 0; v >>= 8) buf[7 - n++] = (uint8_t)(v & 0xff);
+		uint8_t hdr = (uint8_t)(0x80 | n);
+		[out appendBytes:&hdr length:1];
+		[out appendBytes:buf + (8 - n) length:n];
+	}
+	if (len > 0) [out appendBytes:bytes length:len];
+}
+
+static NSData *der_encode_value(id obj)
+{
+	if (obj == nil) return nil;
+	if ([obj isKindOfClass:[NSNumber class]]) {
+		if (CFGetTypeID((__bridge CFTypeRef)obj) == CFBooleanGetTypeID()) {
+			uint8_t b = [obj boolValue] ? 0xff : 0x00;
+			NSMutableData *d = [NSMutableData data];
+			der_append_tlv(d, 0x01, &b, 1);
+			return d;
+		}
+		long long val = [obj longLongValue];
+		uint8_t buf[8];
+		for (int i = 7; i >= 0; i--) {
+			buf[i] = (uint8_t)(val & 0xff);
+			val >>= 8;
+		}
+		int start = 0;
+		while (start < 7 && ((buf[start] == 0x00 && (buf[start + 1] & 0x80) == 0) ||
+		                     (buf[start] == 0xff && (buf[start + 1] & 0x80) != 0))) {
+			start++;
+		}
+		NSMutableData *d = [NSMutableData data];
+		der_append_tlv(d, 0x02, buf + start, (size_t)(8 - start));
+		return d;
+	}
+	if ([obj isKindOfClass:[NSString class]]) {
+		NSData *utf8 = [(NSString *)obj dataUsingEncoding:NSUTF8StringEncoding];
+		NSMutableData *d = [NSMutableData data];
+		der_append_tlv(d, 0x0c, utf8.bytes, utf8.length);
+		return d;
+	}
+	if ([obj isKindOfClass:[NSData class]]) {
+		NSData *raw = (NSData *)obj;
+		NSMutableData *d = [NSMutableData data];
+		der_append_tlv(d, 0x04, raw.bytes, raw.length);
+		return d;
+	}
+	if ([obj isKindOfClass:[NSArray class]]) {
+		NSMutableData *inner = [NSMutableData data];
+		for (id elem in (NSArray *)obj) {
+			NSData *ed = der_encode_value(elem);
+			if (ed == nil) return nil;
+			[inner appendData:ed];
+		}
+		NSMutableData *d = [NSMutableData data];
+		der_append_tlv(d, 0x30, inner.bytes, inner.length);
+		return d;
+	}
+	if ([obj isKindOfClass:[NSDictionary class]]) {
+		NSDictionary *dict = (NSDictionary *)obj;
+		NSArray *keys = [dict.allKeys sortedArrayUsingComparator:^NSComparisonResult(id a, id b) {
+			return [[a description] compare:[b description] options:NSLiteralSearch];
+		}];
+		NSMutableData *inner = [NSMutableData data];
+		for (id k in keys) {
+			if (![k isKindOfClass:[NSString class]]) continue;
+			NSData *vd = der_encode_value(dict[k]);
+			if (vd == nil) return nil;
+			NSMutableData *pair = [NSMutableData data];
+			NSData *ku = [(NSString *)k dataUsingEncoding:NSUTF8StringEncoding];
+			der_append_tlv(pair, 0x0c, ku.bytes, ku.length);
+			[pair appendData:vd];
+			der_append_tlv(inner, 0x30, pair.bytes, pair.length);
+		}
+		NSMutableData *d = [NSMutableData data];
+		der_append_tlv(d, 0xb0, inner.bytes, inner.length);
+		return d;
+	}
+	return nil;
+}
+
+static NSData *der_entitlements_from_xml(NSData *xml)
+{
+	if (xml.length == 0) return nil;
+	id plist = [NSPropertyListSerialization propertyListWithData:xml options:0 format:NULL error:nil];
+	if (![plist isKindOfClass:[NSDictionary class]]) return nil;
+	NSData *dictDer = der_encode_value(plist);
+	if (dictDer == nil) return nil;
+	NSMutableData *body = [NSMutableData data];
+	uint8_t ver = 1;
+	der_append_tlv(body, 0x02, &ver, 1);
+	[body appendData:dictDer];
+	NSMutableData *top = [NSMutableData data];
+	der_append_tlv(top, 0x70, body.bytes, body.length);
+	return top;
+}
+
 /*
  * Native in-process ARM64 ad-hoc Mach-O re-signer (replaces external ldid).
- * Preserves CSSLOT_ENTITLEMENTS if present (or embeds fallbackEntXml for stripped executables),
- * computes fresh SHA-256 4KB page hashes, and writes a valid CSMAGIC_EMBEDDED_SIGNATURE with
- * CS_ADHOC so dyld accepts embedded frameworks and XNU miniamfi + securityd honor entitlements.
+ * Writes an iOS 15+/16.5-compliant CodeDirectory v0x20400 (CS_SUPPORTSEXECSEG) with:
+ *   - CSSLOT_CODEDIRECTORY (SHA-256 4KB page hashes, execSegBase/Limit/Flags, CS_ADHOC)
+ *   - CSSLOT_REQUIREMENTS (empty 12-byte requirements blob, special slot -2)
+ *   - CSSLOT_ENTITLEMENTS (XML plist, special slot -5)
+ *   - CSSLOT_DER_ENTITLEMENTS (DER entitlements, special slot -7, required on iOS 15+)
+ *   - CSSLOT_SIGNATURESLOT (empty 8-byte CMS blob)
  */
 static int adhoc_sign_macho(NSString *path, NSData *fallbackEntXml, NSString *identifier)
 {
 	NSData *orig = [NSData dataWithContentsOfFile:path options:0 error:nil];
 	if (orig == nil || orig.length < 32) return 0;
 
-	NSMutableData *data = nil;
-	const uint8_t *ob = orig.bytes;
-	size_t on = orig.length;
-	if (be32(ob) == 0xcafebabe) {
-		/* Fat Mach-O: thin to the arm64 slice so signing is clean on arm64-only iOS */
-		uint32_t nfat = be32(ob + 4);
-		for (uint32_t i = 0; i < nfat && 8 + (uint64_t)i * 20 + 20 <= on; i++) {
-			const uint8_t *a = ob + 8 + i * 20;
-			if (be32(a) == 0x0100000c) {
-				uint64_t off = be32(a + 8), sz = be32(a + 12);
-				if (off + sz <= on && sz >= 32) {
-					data = [NSMutableData dataWithBytes:ob + off length:(NSUInteger)sz];
-				}
-				break;
-			}
-		}
-		if (data == nil) return 0;
-	} else if (zr_le32(ob) == 0xfeedfacf) {
-		data = [orig mutableCopy];
-	} else {
-		return 0;
-	}
+	uint64_t sliceOff = 0, sliceSz = 0;
+	if (!find_arm64_slice(orig.bytes, orig.length, &sliceOff, &sliceSz)) return 0;
+	NSMutableData *data = [NSMutableData dataWithBytes:(const uint8_t *)orig.bytes + sliceOff length:(NSUInteger)sliceSz];
 
 	uint8_t *b = data.mutableBytes;
 	size_t n = data.length;
 	if (n < 32 || zr_le32(b) != 0xfeedfacf) return 0;
 
-	/* Preserve existing embedded entitlements before stripping old LC_CODE_SIGNATURE */
-	NSData *entXml = raw_entitlements_from_bytes(b, n);
+	/* Preserve existing XML & DER entitlements before stripping old LC_CODE_SIGNATURE */
+	NSData *entXml = raw_cs_slot_from_bytes(b, n, 5, 0xfade7171);
+	NSData *entDer = raw_cs_slot_from_bytes(b, n, 7, 0xfade7172);
 	if (entXml.length == 0 && fallbackEntXml.length > 0) {
 		entXml = fallbackEntXml;
+		entDer = nil;
+	}
+	if (entXml.length > 0 && entDer.length == 0) {
+		entDer = der_entitlements_from_xml(entXml);
 	}
 
+	uint32_t filetype = zr_le32(b + 12);
 	uint32_t ncmds = zr_le32(b + 16);
 	uint32_t sizeofcmds = zr_le32(b + 20);
 	uint64_t off = 32;
 	uint64_t linkedit_off = UINT64_MAX;
+	uint64_t text_fileoff = 0, text_filesize = 0;
 	uint64_t first_sect_off = n;
 	uint64_t cs_lc_off = UINT64_MAX;
 	uint32_t cs_dataoff = 0;
@@ -455,6 +589,9 @@ static int adhoc_sign_macho(NSString *path, NSData *fallbackEntXml, NSString *id
 		if (cmd == 0x19 && cmdsize >= 72) { /* LC_SEGMENT_64 */
 			if (strncmp((const char *)(b + off + 8), "__LINKEDIT", 16) == 0) {
 				linkedit_off = off;
+			} else if (strncmp((const char *)(b + off + 8), "__TEXT", 16) == 0) {
+				text_fileoff = le64(b + off + 40);
+				text_filesize = le64(b + off + 48);
 			}
 			uint32_t nsects = zr_le32(b + off + 64);
 			uint64_t soff = off + 72;
@@ -473,8 +610,9 @@ static int adhoc_sign_macho(NSString *path, NSData *fallbackEntXml, NSString *id
 	}
 	if (linkedit_off == UINT64_MAX) return 0;
 
+	uint64_t le_fileoff = le64(b + linkedit_off + 40);
 	uint32_t code_limit = 0;
-	if (cs_lc_off != UINT64_MAX && cs_dataoff <= n) {
+	if (cs_lc_off != UINT64_MAX && cs_dataoff >= le_fileoff && cs_dataoff <= n) {
 		code_limit = cs_dataoff;
 		[data setLength:code_limit];
 	} else {
@@ -496,10 +634,19 @@ static int adhoc_sign_macho(NSString *path, NSData *fallbackEntXml, NSString *id
 	const char *idStr = (identifier.length > 0 ? identifier : path.lastPathComponent).UTF8String;
 	uint32_t ident_len = (uint32_t)strlen(idStr) + 1;
 
+	uint8_t req_blob[12];
+	put_be32(req_blob + 0, 0xfade0c01); /* CSMAGIC_REQUIREMENTS */
+	put_be32(req_blob + 4, 12);
+	put_be32(req_blob + 8, 0);
+	uint8_t req_hash[CC_SHA256_DIGEST_LENGTH];
+	CC_SHA256(req_blob, sizeof(req_blob), req_hash);
+
+	uint8_t cms_blob[8];
+	put_be32(cms_blob + 0, 0xfade0b01); /* CSMAGIC_BLOBWRAPPER */
+	put_be32(cms_blob + 4, 8);
+
 	uint8_t ent_hash[CC_SHA256_DIGEST_LENGTH];
 	uint32_t ent_blob_len = 0;
-	uint32_t n_special = 0;
-	uint32_t n_blobs = 1;
 	NSMutableData *entBlob = nil;
 	if (entXml.length > 0) {
 		ent_blob_len = 8 + (uint32_t)entXml.length;
@@ -509,26 +656,43 @@ static int adhoc_sign_macho(NSString *path, NSData *fallbackEntXml, NSString *id
 		put_be32(eb + 4, ent_blob_len);
 		memcpy(eb + 8, entXml.bytes, entXml.length);
 		CC_SHA256(eb, ent_blob_len, ent_hash);
-		n_special = 5;
-		n_blobs = 2;
 	}
+
+	uint8_t der_hash[CC_SHA256_DIGEST_LENGTH];
+	uint32_t der_blob_len = 0;
+	NSMutableData *derBlob = nil;
+	if (entDer.length > 0) {
+		der_blob_len = 8 + (uint32_t)entDer.length;
+		derBlob = [NSMutableData dataWithLength:der_blob_len];
+		uint8_t *db = derBlob.mutableBytes;
+		put_be32(db, 0xfade7172); /* CSMAGIC_EMBEDDED_DER_ENTITLEMENTS */
+		put_be32(db + 4, der_blob_len);
+		memcpy(db + 8, entDer.bytes, entDer.length);
+		CC_SHA256(db, der_blob_len, der_hash);
+	}
+
+	uint32_t n_special = derBlob != nil ? 7 : (entBlob != nil ? 5 : 2);
+	uint32_t n_blobs = 3 + (entBlob != nil ? 1 : 0) + (derBlob != nil ? 1 : 0);
 
 	const uint32_t page_size = 4096;
 	const uint32_t n_code_slots = (code_limit + page_size - 1) / page_size;
 	const uint32_t hash_size = CC_SHA256_DIGEST_LENGTH;
-	const uint32_t cd_hdr_size = 44;
+	const uint32_t cd_hdr_size = 88; /* CS_CodeDirectory version 0x20400 (CS_SUPPORTSEXECSEG) */
 	const uint32_t ident_offset = cd_hdr_size;
 	const uint32_t hash_offset = ident_offset + ident_len + n_special * hash_size;
 	const uint32_t cd_size = hash_offset + n_code_slots * hash_size;
 	const uint32_t sb_hdr_size = 12 + n_blobs * 8;
 	const uint32_t cd_blob_off = sb_hdr_size;
-	const uint32_t ent_blob_off = cd_blob_off + cd_size;
-	const uint32_t sb_size = ent_blob_off + ent_blob_len;
+	const uint32_t req_blob_off = cd_blob_off + cd_size;
+	const uint32_t ent_blob_off = req_blob_off + sizeof(req_blob);
+	const uint32_t der_blob_off = ent_blob_off + ent_blob_len;
+	const uint32_t cms_blob_off = der_blob_off + der_blob_len;
+	const uint32_t sb_size = cms_blob_off + sizeof(cms_blob);
 
 	/* Update __LINKEDIT and LC_CODE_SIGNATURE BEFORE hashing code pages */
-	uint64_t le_fileoff = le64(b + linkedit_off + 40);
 	uint64_t new_filesize = ((uint64_t)code_limit + (uint64_t)sb_size) - le_fileoff;
 	uint64_t new_vmsize = (new_filesize + 0x3fffULL) & ~0x3fffULL;
+	if (new_vmsize == 0) new_vmsize = 0x4000ULL;
 	put_le64(b + linkedit_off + 32, new_vmsize);
 	put_le64(b + linkedit_off + 48, new_filesize);
 	put_le32(b + cs_lc_off + 0, 0x1d); /* LC_CODE_SIGNATURE */
@@ -541,17 +705,30 @@ static int adhoc_sign_macho(NSString *path, NSData *fallbackEntXml, NSString *id
 	put_be32(sbp + 0, 0xfade0cc0); /* CSMAGIC_EMBEDDED_SIGNATURE */
 	put_be32(sbp + 4, sb_size);
 	put_be32(sbp + 8, n_blobs);
-	put_be32(sbp + 12, 0); /* CSSLOT_CODEDIRECTORY */
-	put_be32(sbp + 16, cd_blob_off);
+	uint32_t idxOff = 12;
+	put_be32(sbp + idxOff + 0, 0); /* CSSLOT_CODEDIRECTORY */
+	put_be32(sbp + idxOff + 4, cd_blob_off);
+	idxOff += 8;
+	put_be32(sbp + idxOff + 0, 2); /* CSSLOT_REQUIREMENTS */
+	put_be32(sbp + idxOff + 4, req_blob_off);
+	idxOff += 8;
 	if (entBlob != nil) {
-		put_be32(sbp + 20, 5); /* CSSLOT_ENTITLEMENTS */
-		put_be32(sbp + 24, ent_blob_off);
+		put_be32(sbp + idxOff + 0, 5); /* CSSLOT_ENTITLEMENTS */
+		put_be32(sbp + idxOff + 4, ent_blob_off);
+		idxOff += 8;
 	}
+	if (derBlob != nil) {
+		put_be32(sbp + idxOff + 0, 7); /* CSSLOT_DER_ENTITLEMENTS */
+		put_be32(sbp + idxOff + 4, der_blob_off);
+		idxOff += 8;
+	}
+	put_be32(sbp + idxOff + 0, 0x10000); /* CSSLOT_SIGNATURESLOT */
+	put_be32(sbp + idxOff + 4, cms_blob_off);
 
 	uint8_t *cd = sbp + cd_blob_off;
 	put_be32(cd + 0, 0xfade0c02);  /* CSMAGIC_CODEDIRECTORY */
 	put_be32(cd + 4, cd_size);
-	put_be32(cd + 8, 0x00020001);  /* version 2.0.1 */
+	put_be32(cd + 8, 0x00020400);  /* version 2.0.4 (CS_SUPPORTSEXECSEG) */
 	put_be32(cd + 12, 0x00000002); /* CS_ADHOC */
 	put_be32(cd + 16, hash_offset);
 	put_be32(cd + 20, ident_offset);
@@ -562,11 +739,23 @@ static int adhoc_sign_macho(NSString *path, NSData *fallbackEntXml, NSString *id
 	cd[37] = 2;  /* CS_HASHTYPE_SHA256 */
 	cd[38] = 0;  /* platform */
 	cd[39] = 12; /* PAGE_SHIFT = 12 (4096) */
-	put_be32(cd + 40, 0);
+	put_be32(cd + 40, 0);          /* spare2 */
+	put_be32(cd + 44, 0);          /* scatterOffset */
+	put_be32(cd + 48, 0);          /* teamOffset */
+	put_be32(cd + 52, 0);          /* spare3 */
+	put_be64(cd + 56, 0);          /* codeLimit64 */
+	put_be64(cd + 64, text_fileoff);
+	put_be64(cd + 72, text_filesize);
+	put_be64(cd + 80, filetype == 2 ? 1ULL : 0ULL); /* CS_EXECSEG_MAIN_BINARY for MH_EXECUTE */
+
 	memcpy(cd + ident_offset, idStr, ident_len);
-	if (n_special == 5) {
-		/* Special slots are stored at negative indices: -5 (entitlements), -4..-1 (zeros) */
+	/* Special slots are stored at negative indices before hash_offset */
+	memcpy(cd + hash_offset - 2 * hash_size, req_hash, hash_size);
+	if (entBlob != nil) {
 		memcpy(cd + hash_offset - 5 * hash_size, ent_hash, hash_size);
+	}
+	if (derBlob != nil) {
+		memcpy(cd + hash_offset - 7 * hash_size, der_hash, hash_size);
 	}
 	uint8_t *slots = cd + hash_offset;
 	for (uint32_t p = 0; p < n_code_slots; p++) {
@@ -575,9 +764,14 @@ static int adhoc_sign_macho(NSString *path, NSData *fallbackEntXml, NSString *id
 		uint32_t chunk = rem < page_size ? rem : page_size;
 		CC_SHA256(b + s, chunk, slots + (size_t)p * hash_size);
 	}
+	memcpy(sbp + req_blob_off, req_blob, sizeof(req_blob));
 	if (entBlob != nil) {
 		memcpy(sbp + ent_blob_off, entBlob.bytes, ent_blob_len);
 	}
+	if (derBlob != nil) {
+		memcpy(sbp + der_blob_off, derBlob.bytes, der_blob_len);
+	}
+	memcpy(sbp + cms_blob_off, cms_blob, sizeof(cms_blob));
 
 	[data appendData:sb];
 	NSString *tmpOut = [path stringByAppendingString:@".hakios-sign"];
@@ -740,7 +934,7 @@ static NSMutableDictionary *bundle_record(NSString *path, NSString *type, NSStri
 	d[@"IsContainerized"] = @(contained);
 	d[@"Path"] = path;
 	d[@"SignerOrganization"] = @"Apple Inc.";
-	d[@"SignatureVersion"] = @132352;
+	d[@"SignatureVersion"] = @132096;
 	d[@"SignerIdentity"] = @"Apple iPhone OS Application Signing";
 	d[@"IsAdHocSigned"] = @YES;
 	d[@"LSInstallType"] = @1;
