@@ -49,7 +49,6 @@ This repository contains the complete device-specific source tree - bare-metal c
 
 ## Known Quirks & Limitations
 
-- **Settings -> iPhone Storage bar vs. About**: `Settings -> General -> About` accurately reports **64 GB** when DSU storage is active, while the `iPhone Storage` breakdown bar still reads the separate 2.3 GB read-only root APFS container (`/`). Actual writable `/private/var` capacity is 64 GB.
 - **YouTube in Safari**: Video playback and audio work smoothly, currently capped at 360p in Safari.
 - **App Store**: Apple's stock App Store requires FairPlay enrollment (not supported on-device); use the built-in Home Screen **Install IPA** sideloader for decrypted `.ipa` apps instead.
 

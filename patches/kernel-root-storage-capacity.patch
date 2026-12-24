@@ -1,0 +1,52 @@
+# Apply against hakios-xnu-kernel (and mirror the 2-hook HFS stats export in xnu-src/bsd/hfs/hfs_vfsops.c)
+diff --git a/xnu/files/bsd/miscfs/apfs/apfs_vfsops.c b/xnu/files/bsd/miscfs/apfs/apfs_vfsops.c
+index d944094..c12faff 100644
+--- a/xnu/files/bsd/miscfs/apfs/apfs_vfsops.c
++++ b/xnu/files/bsd/miscfs/apfs/apfs_vfsops.c
+@@ -1366,19 +1366,42 @@ apfs_vget(mount_t mp, ino64_t ino, vnode_t *vpp, __unused vfs_context_t ctx)
+ 	return apfs_node_vnode(APFS_MP(mp), (uint64_t)ino, NULLVP, NULL, vpp);
+ }
+ 
++volatile uint64_t hakios_var_blocks;
++volatile uint64_t hakios_var_bfree;
++volatile uint64_t hakios_var_bavail;
++volatile uint32_t hakios_var_bsize;
++
+ static int
+ apfs_vfs_getattr(mount_t mp, struct vfs_attr *fsap, __unused vfs_context_t ctx)
+ {
+ 	struct apfs_mount *am = APFS_MP(mp);
+ 	uint64_t files = am->am_vol.num_files + am->am_vol.num_dirs;
++	uint64_t total_blocks = am->am_nx.block_count;
++	uint64_t free_blocks = 0;
++	uint64_t avail_blocks = 0;
++	uint64_t used_blocks = am->am_vol.alloc_count;
++
++	/* Present shared container capacity on "/" using live /private/var volume stats
++	 * so iOS StorageSettings / CacheDelete do not see 2.4 GB / 0 free on the RO system APFS. */
++	if (strcmp(vfs_statfs(mp)->f_mntonname, "/") == 0 && hakios_var_blocks > 0 && hakios_var_bsize > 0 && am->am_nx.block_size > 0) {
++		uint64_t vb = (hakios_var_blocks * (uint64_t)hakios_var_bsize) / am->am_nx.block_size;
++		uint64_t vf = (hakios_var_bfree * (uint64_t)hakios_var_bsize) / am->am_nx.block_size;
++		uint64_t va = (hakios_var_bavail * (uint64_t)hakios_var_bsize) / am->am_nx.block_size;
++		if (vb > total_blocks) {
++			total_blocks = vb;
++			free_blocks = (vf > am->am_vol.alloc_count) ? (vf - am->am_vol.alloc_count) : 0;
++			avail_blocks = (va > am->am_vol.alloc_count) ? (va - am->am_vol.alloc_count) : 0;
++			used_blocks = (total_blocks > free_blocks) ? (total_blocks - free_blocks) : am->am_vol.alloc_count;
++		}
++	}
+ 
+ 	VFSATTR_RETURN(fsap, f_objcount, files);
+ 	VFSATTR_RETURN(fsap, f_bsize, am->am_nx.block_size);
+ 	VFSATTR_RETURN(fsap, f_iosize, am->am_nx.block_size);
+-	VFSATTR_RETURN(fsap, f_blocks, am->am_nx.block_count);
+-	VFSATTR_RETURN(fsap, f_bfree, 0);
+-	VFSATTR_RETURN(fsap, f_bavail, 0);
+-	VFSATTR_RETURN(fsap, f_bused, am->am_vol.alloc_count);
++	VFSATTR_RETURN(fsap, f_blocks, total_blocks);
++	VFSATTR_RETURN(fsap, f_bfree, free_blocks);
++	VFSATTR_RETURN(fsap, f_bavail, avail_blocks);
++	VFSATTR_RETURN(fsap, f_bused, used_blocks);
+ 	VFSATTR_RETURN(fsap, f_files, files);
+ 	VFSATTR_RETURN(fsap, f_ffree, 0);
+ 
