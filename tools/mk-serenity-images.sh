@@ -122,6 +122,14 @@ if [ -d "$SERENITY/userland/installer" ]; then
 	python3 "$SERENITY/tools/adhoc_sign.py" "$RWORK/lib/libhakios.installer.dylib" \
 		"" "com.hakios.installer"
 	chmod 755 "$RWORK/lib/libhakios.installer.dylib"
+	"$XCLANG" -arch arm64 -isysroot "$ISDK" -O2 -fobjc-arc -Wall -Wextra \
+		-dynamiclib -install_name /redwood/lib/libhakios.ci.dylib \
+		-framework Foundation -framework CoreImage \
+		-o "$RWORK/lib/libhakios.ci.dylib" "$INST_SRC/ci_swrender.m"
+	python3 "$SERENITY/tools/adhoc_sign.py" "$RWORK/lib/libhakios.ci.dylib" \
+		"" "com.hakios.ci"
+	chmod 755 "$RWORK/lib/libhakios.ci.dylib"
+	echo '/redwood/lib/libhakios.ci.dylib WhatsApp' >> "$RWORK/etc/inject.conf"
 	cp "$INST_SRC/com.hakios.installerd.plist" "$RWORK/LaunchDaemons/com.hakios.installerd.plist"
 fi
 
